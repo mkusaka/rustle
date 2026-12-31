@@ -39,7 +39,8 @@ splice("lib.rs", "        match (sess.target.requires_lto,", "        if sess.op
         {
             sess.dcx().warn("rustc disabled local ThinLTO for this output. Use -Ccodegen-units=2 or higher and avoid -o");
         }
-        if sess.target.requires_lto || (lto || producer || rustle_local_thin)
+        if (sess.target.requires_lto && !rustle_platform_probe(sess))
+            || (lto || producer || rustle_local_thin)
             && !matches!(sess.opts.target_triple.to_string().as_str(),
                 "x86_64-unknown-linux-gnu"
                     | "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"

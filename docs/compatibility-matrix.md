@@ -252,13 +252,14 @@ and AArch64 ILP32.
 
 
 The 215 candidate failures break down by first diagnostic as follows.
-A target can have further problems behind that diagnostic.
+A target can have further problems behind that diagnostic. Resolving
+target features for Cargo's platform queries lets more targets reach ISA
+selection. It does not give Cranelift an instruction emitter for those targets.
 
 | Diagnostic group | Targets |
 | --- | ---: |
-| Cranelift ISA unavailable | 129 |
-| Required ABI feature missing | 62 |
-| Target triple unrecognized | 19 |
+| Cranelift ISA unavailable | 183 |
+| Target triple unrecognized | 27 |
 | Required sanitizer unsupported | 1 |
 | AArch64 ILP32 | 2 |
 | SGX hardening unavailable | 1 |

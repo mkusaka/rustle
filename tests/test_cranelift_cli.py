@@ -163,12 +163,15 @@ class WorkspaceSelection(unittest.TestCase):
             target = "aarch64-unknown-linux-gnu"
             both = [target, "wasm32-unknown-unknown"]
 
-            def selected(*args):
-                return platforms("check", ["--workspace", *args], {}, {"packages": [guest, board]}, [target])
+            def selected(*args, action="check"):
+                return platforms(action, ["--workspace", *args], {}, {"packages": [guest, board]}, [target])
 
             for flags in ([], ["--all-targets"], ["--bins"], ["--tests"]):
                 self.assertEqual(selected(*flags), [target])
                 self.assertEqual(selected(*flags, "--features=board/full"), both)
+            for command in ("clippy", "doc", "fix", "nextest"):
+                self.assertEqual(selected("--bins", action=command), [target])
+                self.assertEqual(selected("--bins", "-Fboard/full", action=command), both)
             board["features"]["default"] = ["full"]
             self.assertEqual(selected("--bins"), both)
             self.assertEqual(selected("--bins", "--no-default-features"), [target])

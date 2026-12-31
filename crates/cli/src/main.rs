@@ -928,8 +928,10 @@ fn workspace_platforms(
     let all_examples = all_examples || default_test;
     // With no dependency edges, Cargo cannot unify features through
     // another package. Keep that resolution with Cargo in other workspaces.
-    let local_features =
-        matches!(action, "build" | "check" | "test" | "bench") && independent_members(members);
+    let local_features = matches!(
+        action,
+        "build" | "check" | "test" | "bench" | "doc" | "fix" | "nextest"
+    ) && independent_members(members);
     let mut count = 0;
     for package in members {
         let name = package["name"]

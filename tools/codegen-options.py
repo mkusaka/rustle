@@ -7,6 +7,18 @@ text = path.read_text().replace("Cranelift version: {}", "Cranelift version: {} 
 anchor = "        // Set `config` if not already set."
 if text.count(anchor) != 1:
     raise SystemExit("Cranelift backend init changed")
+text += """
+// Cargo probes every workspace platform before choosing build roots.
+// These print requests stop rustc before code generation. In particular,
+// link-args and native-static-libs must not take this path.
+fn rustle_platform_probe(sess: &EarlySession) -> bool {
+    use rustc_session::config::PrintKind;
+    !sess.opts.prints.is_empty()
+        && sess.opts.prints.iter().all(|p| matches!(p.kind,
+            PrintKind::FileNames | PrintKind::Sysroot | PrintKind::SplitDebuginfo
+            | PrintKind::CrateName | PrintKind::Cfg))
+}
+"""
 path.write_text(text.replace(anchor, """        // EarlySession has no final Session mitigation or LTO policy yet.
         // Inspect explicit requests only. In particular embed_bitcode defaults
         // to true even when the user supplied no bitcode options.
@@ -40,13 +52,15 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
         let fuchsia_scs = matches!(sess.opts.target_triple.to_string().as_str(),
             "aarch64-unknown-fuchsia" | "riscv64gc-unknown-fuchsia")
             && sess.sanitizers() == rustc_target::spec::SanitizerSet::SHADOWCALLSTACK;
-        // Cargo probes every workspace platform before choosing build
-        // roots. These print requests stop rustc before code generation.
-        use rustc_session::config::PrintKind;
-        let platform_probe = !sess.opts.prints.is_empty()
-            && sess.opts.prints.iter().all(|p| matches!(p.kind,
-                PrintKind::FileNames | PrintKind::Sysroot | PrintKind::SplitDebuginfo
-                | PrintKind::CrateName | PrintKind::Cfg));
+        let platform_probe = rustle_platform_probe(sess);
+        // The session includes sanitizer defaults from the target itself.
+        // A query needs no runtime. Explicit overrides still require checks.
+        #[allow(rustc::bad_opt_access)]
+        let sanitizer_probe = platform_probe && z.sanitizer.is_empty()
+            && z.sanitizer_ignorelist.is_empty() && z.sanitizer_recover.is_empty()
+            && matches!(sess.opts.target_triple.to_string().as_str(),
+                "x86_64-unknown-linux-gnuasan" | "x86_64-unknown-linux-gnumsan"
+                | "x86_64-unknown-linux-gnutsan");
         if fuchsia_scs && ((!platform_probe && sess.panic_strategy().unwinds())
             || !z.sanitizer_ignorelist.is_empty() || !z.sanitizer_recover.is_empty())
         {
@@ -71,7 +85,7 @@ path.write_text(text.replace(anchor, """        // EarlySession has no final Ses
             (cg.profile_sample_use.is_some(), "-Cprofile-sample-use"),
             (cg.linker_plugin_lto.enabled(), "-Clinker-plugin-lto"),
             (!cg.passes.is_empty(), "-Cpasses"),
-            (!sess.sanitizers().is_empty() && !fuchsia_scs && !system_lsan, "-Zsanitizer"),
+            (!sess.sanitizers().is_empty() && !fuchsia_scs && !sanitizer_probe && !system_lsan, "-Zsanitizer"),
             // Standalone liblsan does not consume compiler-side ignorelists
             // or instrument recoverable accesses.
             (system_lsan && !z.sanitizer_ignorelist.is_empty(), "-Zsanitizer-ignorelist"),

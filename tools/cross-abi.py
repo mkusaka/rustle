@@ -14,7 +14,7 @@ def after(path, anchor, code):
 
 
 after("lib.rs", "    fn target_config(&self, sess: &EarlySession) -> TargetConfig {", """
-        if sess.target.env == Env::Sgx {
+        if sess.target.env == Env::Sgx && !rustle_platform_probe(sess) {
             sess.dcx().fatal("Rustle cannot provide the required SGX LVI hardening");
         }""")
 after("lib.rs", "        let target_features = match sess.target.arch {", """

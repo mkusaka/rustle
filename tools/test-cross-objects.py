@@ -100,6 +100,24 @@ check("aarch64-unknown-none", ("elf", 2, 1, 0, 0, 183, 0))
 check("x86_64-unknown-helenos", ("elf", 2, 1, 0, 0, 62, 0))
 check("riscv64gc-unknown-managarm-mlibc", ("elf", 2, 1, 0, 0, 243, 5))
 check("x86_64-fortanix-unknown-sgx", b"SGX LVI hardening")
+
+# Only Cargo platform discovery is exempt from build-time requirements.
+for target, message in (
+    ("amdgcn-amd-amdhsa", b"CLIF LTO requires"),
+    ("x86_64-fortanix-unknown-sgx", b"SGX LVI hardening"),
+    ("x86_64-unknown-linux-gnuasan", b"-Zsanitizer"),
+    ("x86_64-unknown-linux-gnumsan", b"-Zsanitizer"),
+    ("x86_64-unknown-linux-gnutsan", b"-Zsanitizer"),
+):
+    query = subprocess.check_output(
+        [compiler, f"-Zcodegen-backend={backend}", "--target", target,
+         "--crate-name=___", "--crate-type=rlib", "--print=file-names",
+         "--print=sysroot", "--print=split-debuginfo", "--print=crate-name",
+         "--print=cfg", "-"], input=b"", env=dict(os.environ, RUSTC_BOOTSTRAP="1"), timeout=60)
+    assert b"target_arch=" in query, target
+    check(target, message, "--emit=link", "--print=link-args")
+
+
 for target in ("x86_64-unknown-uefi", "x86_64-unknown-none",
                "aarch64-unknown-none-softfloat", "aarch64v8r-unknown-none-softfloat",
                "riscv64im-unknown-none-elf", "riscv64imac-unknown-none-elf",

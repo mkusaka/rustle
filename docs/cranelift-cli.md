@@ -683,8 +683,8 @@ A default `cargo test` includes enabled tests, doctests and ordinary examples.
 `--tests` selects enabled tests. Explicit `--doc` also includes Rust libraries
 marked `doctest = false`. For `cargo bench` and `--benches`, the launcher
 reads each selected package's benchmark settings from its manifest.
-In a workspace with no dependencies, build, check, test and bench can also
-exclude targets with inactive `required-features` before choosing platforms.
+In a workspace with no dependencies, build, check, test, bench, doc, fix,
+Clippy and nextest can also exclude targets with inactive `required-features` before choosing platforms.
 For example, a separate board binary need not support the guest platform
 when running `cargo rustle test --workspace --test guest-check`.
 In automatic mode, a separate bare binary in another member does not

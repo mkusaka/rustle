@@ -2033,7 +2033,8 @@ def workspace_platforms(action, flags, env, metadata, targets):
 
     # Without dependency edges, no other member can activate a feature
     # through Cargo's dependency feature unification.
-    local_features = action in ("build", "check", "test", "bench") and independent_members(members)
+    local_features = (action in ("build", "check", "test", "bench", "doc", "fix", "clippy", "nextest")
+                      and independent_members(members))
     restrict = (explicit or tests or benches) and "--all-targets" not in flags
 
     def matches(package, target, data):
