@@ -163,8 +163,10 @@ class WorkspaceSelection(unittest.TestCase):
             target = "aarch64-unknown-linux-gnu"
             both = [target, "wasm32-unknown-unknown"]
 
+            members = [guest, board]
+
             def selected(*args, action="check"):
-                return platforms(action, ["--workspace", *args], {}, {"packages": [guest, board]}, [target])
+                return platforms(action, ["--workspace", *args], {}, {"packages": members}, [target])
 
             for flags in ([], ["--all-targets"], ["--bins"], ["--tests"]):
                 self.assertEqual(selected(*flags), [target])
@@ -175,7 +177,14 @@ class WorkspaceSelection(unittest.TestCase):
             board["features"]["default"] = ["full"]
             self.assertEqual(selected("--bins"), both)
             self.assertEqual(selected("--bins", "--no-default-features"), [target])
-            guest["dependencies"].append(dict(name="board", features=["full"]))
+            util = Path(tmp) / "tools"
+            members.append(dict(id="u", name="util", manifest_path=str(util / "Cargo.toml"), dependencies=[],
+                                targets=[dict(kind=["lib"], name="util")]))
+            guest["dependencies"].append(dict(name="util", rename="helper", path=str(util)))
+            self.assertEqual(selected("--bins", "--no-default-features"), [target])
+            guest["dependencies"].append(dict(name="board", path=tmp, features=["full"]))
+            self.assertEqual(selected("--bins", "--no-default-features"), both)
+            guest["dependencies"][-1] = dict(name="external")
             self.assertEqual(selected("--bins", "--no-default-features"), both)
 
     def test_read_only_workspace_target_probe(self):

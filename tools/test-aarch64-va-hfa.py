@@ -12,6 +12,12 @@ mixed = h["mixed"]
 TAIL = 0x7ff8000034567890
 EXTRA_ELF = ("aarch64-linux-android", "aarch64-unknown-freebsd", "aarch64-unknown-netbsd",
              "aarch64-unknown-openbsd", "aarch64-unknown-linux-ohos", "aarch64-unknown-none",
+             "aarch64-kmc-solid_asp3", "aarch64-nintendo-switch-freestanding",
+             "aarch64-oe-linux-gnu", "aarch64-unknown-helenos",
+             "aarch64-unknown-illumos", "aarch64-unknown-l4re-uclibc",
+             "aarch64-unknown-managarm-mlibc", "aarch64-unknown-nto-qnx700",
+             "aarch64-unknown-nto-qnx710", "aarch64-unknown-nto-qnx710_iosock",
+             "aarch64-unknown-qnx", "aarch64-unknown-redox",
              "aarch64-unknown-fuchsia")
 
 

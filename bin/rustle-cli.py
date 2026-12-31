@@ -1871,7 +1871,18 @@ pub fn entry() -> u8 { 42 }
 
 
 def independent_members(members):
-    return all(p.get("dependencies") == [] for p in members)
+    # Unknown external edges can change workspace feature unification.
+    names = {p["name"] for p in members if "name" in p}
+    paths = {Path(p["manifest_path"]).parent: p["name"] for p in members if p.get("manifest_path")}
+    for p in members:
+        if "dependencies" not in p:
+            return set()
+        for dep in p["dependencies"]:
+            if not dep.get("path") or Path(dep["path"]) not in paths:
+                return set()
+            names.discard(p["name"])
+            names.discard(paths[Path(dep["path"])])
+    return names
 
 
 def enabled_bin(flags, package, target):
@@ -2031,14 +2042,13 @@ def workspace_platforms(action, flags, env, metadata, targets):
     elif defaults and action == "bench":
         benches = True
 
-    # Without dependency edges, no other member can activate a feature
-    # through Cargo's dependency feature unification.
-    local_features = (action in ("build", "check", "test", "bench", "doc", "fix", "clippy", "nextest")
-                      and independent_members(members))
+    filter_features = action in ("build", "check", "test", "bench", "doc", "fix", "clippy", "nextest")
+    isolated = independent_members(members) if filter_features else set()
     restrict = (explicit or tests or benches) and "--all-targets" not in flags
 
     def matches(package, target, data):
-        if target["kind"][0] == "custom-build" or (local_features and not enabled_bin(flags, package, target)):
+        if target["kind"][0] == "custom-build" or (
+                package["name"] in isolated and not enabled_bin(flags, package, target)):
             return False
         if not restrict:
             return True
@@ -2060,7 +2070,7 @@ def workspace_platforms(action, flags, env, metadata, targets):
         data = bench_manifest(package) if benches else None
         return "targets" not in package or any(matches(package, t, data) for t in package["targets"])
 
-    if restrict or local_features:
+    if restrict or isolated:
         selected = list(filter(selected_target, selected))
     platforms = set()
     for package in selected:
@@ -2297,7 +2307,7 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None, con
         return aggregate or any(name_match(spec, target.get("name", "")) is not False for spec in names)
 
     # Run must still consider disabled binaries for ambiguity diagnostics.
-    local_features = not running and not scan_all and independent_members(metadata["packages"])
+    isolated = set() if running or scan_all else independent_members(metadata["packages"])
 
     def possible():
         for p in metadata["packages"]:
@@ -2306,7 +2316,7 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None, con
             # CARGO_BIN_EXE_* is local to the integration test's package.
             # Binary artifacts can still cross that boundary via bindeps.
             data = bench_manifest(p) if bench_defaults and not scan_all else None
-            targets = [t for t in p["targets"] if not local_features or enabled_bin(flags, p, t)]
+            targets = [t for t in p["targets"] if p.get("name") not in isolated or enabled_bin(flags, p, t)]
             needs_bins = scan_all or (harness and any(integration(t, data) for t in targets))
             if any(candidate(t, needs_bins) and bare_executable(t, False) for t in targets):
                 return True
@@ -2346,7 +2356,7 @@ def classify_bare(metadata, flags, *, running=False, env=None, harness=None, con
             if resolved is not None or (not named and not running):
                 # Workspace-wide unification also includes unselected members.
                 required = target.get("required-features", [])
-                need_graph = (not local_features and len(metadata["packages"]) > 1 and bool(required)) or any(
+                need_graph = (p.get("name") not in isolated and len(metadata["packages"]) > 1 and bool(required)) or any(
                     "/" in f for f in required)
                 if resolved is None and not need_graph:
                     active = enabled_bin(flags, p, target)

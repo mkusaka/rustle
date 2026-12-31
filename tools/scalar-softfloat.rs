@@ -28,7 +28,8 @@ fn rustle_lower_softfloat(tcx: TyCtxt<'_>, func: &mut cranelift_codegen::ir::Fun
         for inst in f.layout.block_insts(block) {
             if dfg.inst_values(inst).chain(dfg.inst_results(inst).iter().copied()).any(float)
                 && !matches!(dfg.insts[inst].opcode(),
-                    Opcode::F16const | Opcode::F32const | Opcode::F64const | Opcode::Bitcast | Opcode::Select
+                    Opcode::F16const | Opcode::F32const | Opcode::F64const
+                    | Opcode::F128const | Opcode::Bitcast | Opcode::Select
                     | Opcode::Load | Opcode::Store
                     | Opcode::Jump | Opcode::Brif | Opcode::BrTable | Opcode::Return
                     | Opcode::Call | Opcode::CallIndirect | Opcode::TryCall | Opcode::TryCallIndirect
@@ -66,6 +67,7 @@ fn rustle_lower_softfloat(tcx: TyCtxt<'_>, func: &mut cranelift_codegen::ir::Fun
             }
         }
     }
+    let mut quads = Vec::new();
     for block in f.layout.blocks() {
         for inst in f.layout.block_insts(block) {
             dfg.map_inst_values(inst, |v| remap.get(&v).copied().unwrap_or(v));
@@ -73,9 +75,24 @@ fn rustle_lower_softfloat(tcx: TyCtxt<'_>, func: &mut cranelift_codegen::ir::Fun
                 Data::UnaryIeee16 { imm, .. } => i64::from(imm.bits()),
                 Data::UnaryIeee32 { imm, .. } => i64::from(imm.bits()),
                 Data::UnaryIeee64 { imm, .. } => imm.bits() as i64,
+                Data::UnaryConst { opcode: Opcode::F128const, constant_handle } => {
+                    let bytes = dfg.constants.get(constant_handle).as_slice();
+                    quads.push((inst, u128::from_le_bytes(bytes.try_into().unwrap())));
+                    continue;
+                }
                 _ => continue,
             };
             dfg.insts[inst] = Data::UnaryImm { opcode: Opcode::Iconst, imm: bits.into() };
         }
+    }
+    // The frontend can synthesize an f128 zero while sealing SSA blocks,
+    // even if the Rust function contains no explicit binary128 literals.
+    // Keep the remapped result SSA value and split its 128-bit constant.
+    for (inst, bits) in quads {
+        use cranelift_codegen::cursor::{Cursor, FuncCursor};
+        let mut cur = FuncCursor::new(func).at_inst(inst);
+        let lo = cur.ins().iconst(types::I64, bits as i64);
+        let hi = cur.ins().iconst(types::I64, (bits >> 64) as i64);
+        cur.func.dfg.insts[inst] = Data::Binary { opcode: Opcode::Iconcat, args: [lo, hi] };
     }
 }

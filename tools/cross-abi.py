@@ -611,17 +611,6 @@ after("codegen_f16_f128.rs", "            let rhs = f16_to_f32(fx, rhs);", """
                 return fcmp(fx, cc, lhs, rhs);
             }""")
 
-# CLIF integer constants hold at most 64 immediate bits. Build both halves
-# of a soft binary128 constant before nominal FP types are removed.
-after("value_and_place.rs", "            ty::Float(FloatTy::F128) => {", """
-                if crate::rustle_scalar_softfloat(fx.tcx.sess) {
-                    let bits = const_val.to_bits(layout.size);
-                    let lo = fx.bcx.ins().iconst(types::I64, bits as i64);
-                    let hi = fx.bcx.ins().iconst(types::I64, (bits >> 64) as i64);
-                    let pair = fx.bcx.ins().iconcat(lo, hi);
-                    return CValue::by_val(codegen_bitcast(fx, types::F128, pair), layout);
-                }""")
-
 # Sign changes must preserve signed zero and signaling NaN payloads.
 after("intrinsics/mod.rs", "    let (name, arg_count, ty, clif_ty) = match intrinsic {", """
         sym::copysignf16 | sym::copysignf32 | sym::copysignf64 | sym::copysignf128
@@ -647,7 +636,7 @@ for symbol, mode in (("floor", "Floor"), ("ceil", "Ceil"), ("trunc", "Trunc"),
     if legacy_round:
         stem = symbol + ("_" if symbol == "round_ties_even" else "")
         after("intrinsics/mod.rs", "    let (name, arg_count, ty, clif_ty) = match intrinsic {", f"""
-        sym::{stem}f16 | sym::{stem}f32 | sym::{stem}f64
+        sym::{stem}f16 | sym::{stem}f32 | sym::{stem}f64 | sym::{stem}f128
             if crate::rustle_scalar_softfloat(fx.tcx.sess) =>
         {{
             intrinsic_args!(fx, args => (x); intrinsic);
@@ -658,9 +647,78 @@ for symbol, mode in (("floor", "Floor"), ("ceil", "Ceil"), ("trunc", "Trunc"),
         }}""")
     else:
         softfloat_before("intrinsics/mod.rs", "                (sym::fabs, F32 | F64) => Codegen(fx.bcx.ins().fabs(x)),", f"""
-                (sym::{symbol}, F16 | F32 | F64) if crate::rustle_scalar_softfloat(fx.tcx.sess) => {{
+                (sym::{symbol}, F16 | F32 | F64 | F128) if crate::rustle_scalar_softfloat(fx.tcx.sess) => {{
                     Codegen(rustle_soft_round(fx, SoftRound::{mode}, x))
                 }}
 """)
 with (src / "intrinsics/mod.rs").open("a") as out:
     out.write("\n" + Path(__file__).with_name("softfloat-round.rs").read_text())
+
+# Call the correctly sized compiler-builtins entry point directly. Widening
+# an f16 fused operation through f32 can introduce double rounding.
+for operation, arity, libm in (("sqrt", 1, "sqrt"), ("fma", 3, "fma"),
+                               ("minimum", 2, "fminimum"), ("maximum", 2, "fmaximum"),
+                               ("minimum_number_nsz_", 2, "fminimum_num"),
+                               ("maximum_number_nsz_", 2, "fmaximum_num")):
+    symbols = [operation, "fmuladd"] if operation == "fma" else [operation]
+    if arity == 2 or legacy_round:
+        symbols = [f"{op}f{width}" for op in symbols for width in (16, 32, 64, 128)]
+    pattern = " | ".join(f"sym::{symbol}" for symbol in symbols)
+    after("intrinsics/mod.rs", "    let (name, arg_count, ty, clif_ty) = match intrinsic {", f"""
+        {pattern} if crate::rustle_scalar_softfloat(fx.tcx.sess) => {{
+            assert_eq!(args.len(), {arity});
+            let ty = fx.clif_type(ret.layout().ty).unwrap();
+            let name = match ty {{
+                types::F16 => "{libm}f16",
+                types::F32 => "{libm}f",
+                types::F64 => "{libm}",
+                types::F128 => "{libm}f128",
+                _ => unreachable!(),
+            }};
+            let values: Vec<_> = args.iter().map(|arg| {{
+                codegen_operand(fx, &arg.node).load_scalar(fx)
+            }}).collect();
+            let arg = AbiParam::new(ty);
+            let value = fx.lib_call(name, vec![arg; {arity}], vec![arg], &values)[0];
+            ret.write_cvalue(fx, CValue::by_val(value, ret.layout()));
+            return true;
+        }}""")
+
+# AAPCS soft-float casts scalar FP arguments and results at the C boundary.
+# RV64 LP64 uses FloatBits for half, single and double parameters only.
+# A runtime helper and its Rust definition can occur in the same CGU when
+# rebuilding compiler-builtins. Declare the symbol with its physical ABI,
+# preserving nominal SSA types until rustle_lower_softfloat runs.
+path = src / "abi/mod.rs"
+code = path.read_text()
+anchor = """        let func_id = declare_import_function(self.tcx, self.module, name, &sig);
+        let func_ref = self.module.declare_func_in_func(func_id, self.bcx.func);"""
+if code.count(anchor) != 1:
+    raise SystemExit("Unexpected runtime call ABI")
+path.write_text(code.replace(anchor, """        let soft = crate::rustle_scalar_softfloat(self.tcx.sess);
+        let mut physical;
+        let declaration = if soft {
+            physical = sig.clone();
+            if self.tcx.sess.target.arch == Arch::AArch64 {
+                for arg in physical.params.iter_mut().chain(&mut physical.returns) {
+                    if arg.value_type.is_float() {
+                        arg.value_type = arg.value_type.as_int();
+                    }
+                }
+            } else {
+                for arg in &mut physical.params {
+                    if matches!(arg.value_type, types::F16 | types::F32 | types::F64) {
+                        arg.value_type = arg.value_type.as_int();
+                    }
+                }
+            }
+            &physical
+        } else {
+            &sig
+        };
+        let func_id = declare_import_function(self.tcx, self.module, name, declaration);
+        let func_ref = self.module.declare_func_in_func(func_id, self.bcx.func);
+        if soft {
+            let sig_ref = self.bcx.func.dfg.ext_funcs[func_ref].signature;
+            self.bcx.func.dfg.signatures[sig_ref] = sig;
+        }"""))

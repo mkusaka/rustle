@@ -111,7 +111,12 @@ returns records of two to four `f16`, bfloat16, `f32`, `f64`, `f128` or
 
 The [ELF register probe](../tools/test-aarch64-elf-registers.py) runs
 object code in Unicorn at O0 and O3 for AArch64 Linux with glibc,
-musl or OHOS, Android, FreeBSD, NetBSD, OpenBSD and `aarch64-unknown-none`.
+musl or OHOS, Android, FreeBSD, NetBSD, OpenBSD, Fuchsia and
+`aarch64-unknown-none`. It also covers KMC SOLID, Switch freestanding,
+OpenEmbedded GNU/Linux, HelenOS, illumos, L4Re uClibc, Managarm mlibc,
+Redox and four QNX triples (`nto-qnx700`, `nto-qnx710`, `nto-qnx710_iosock`
+and `qnx`). The probe runs functions extracted from object files.
+It does not exercise an OS runtime or verify target system libraries.
 It checks the raw bits in the argument and return registers, rotates
 a homogeneous triple and reads the ninth argument from the stack.
 It also checks the Rust ABI for 15 narrow integer and pointer SIMD types.
@@ -625,9 +630,10 @@ both complete half-precision input sets on macOS and 216 stack words
 on each of the remaining eight supported Darwin targets. It requires
 Unicorn and pyelftools. It reads the generated objects directly.
 
-On Android, FreeBSD, NetBSD, OpenBSD, Linux OHOS and
-`aarch64-unknown-none`, the [record probe](../tools/test-aarch64-va-hfa.py)
-also passes unnamed short vectors and records with one to four half,
+On the ELF register targets above, except for the standard GNU/Linux
+and musl Linux triples covered by the C receiver, the
+[record probe](../tools/test-aarch64-va-hfa.py) also passes unnamed
+short vectors and records with one to four half,
 quad or vector fields. A typed receiver checks the record fields,
 then reads the next double and integer using `va_arg`. Each target
 runs 376 LLVM controls and 752 mixed calls, including cases where
@@ -944,10 +950,10 @@ and the three RV64 LP64 targets above, Rustle carries scalar `f16`, `f32`,
 multiplication, division and comparisons to soft-float runtime calls.
 Negation, absolute value and copy-sign operate on sign bits and preserve
 NaN payloads. Rustle also lowers `floor`, `ceil`, `trunc`, `round` and
-`round_ties_even` for `f16`, `f32` and `f64` with integer instructions.
-The cast probe checks conversions between
-`f16`, `f32` and `f64`, conversions to and from 8-, 16-, 32-, 64- and 128-bit
-integers, and an exact `f128` round trip through `f64`. SIMD signatures
+`round_ties_even` for all four widths with integer instructions.
+The cast probe checks each width against signed and unsigned 8-, 16-,
+32-, 64- and 128-bit integers in both directions, conversions among
+`f16`, `f32` and `f64`, and an exact `f128` round trip through `f64`. SIMD signatures
 remain unsupported on these targets.
 
 Run the [scalar probe](../tools/test-cross-softfloat.py) with GNU target
@@ -964,10 +970,13 @@ done
 The probe also accepts `aarch64v8r-unknown-none-softfloat` with the AArch64
 soft-float archive and `riscv64im-unknown-none-elf` with RV64IM LP64
 `libgcc.a`. It checks arithmetic, six comparisons including unordered
-inputs, 9,561 casts, 3,216 sign operations and 8,345 rounding cases at
+inputs, 20,861 casts, 3,216 sign operations and 19,705 rounding cases at
 each of optimization levels 0 and 3. Set `RUSTLE_SOFTFLOAT_ALL_HALF=1`
-to check rounding for every non-NaN `f16` bit pattern. These are user-mode
-checks with prebuilt runtime helpers. They do not boot a board or rebuild
+to check rounding for every non-NaN `f16` bit pattern. With a matching
+`compiler_builtins` archive it also checks square roots, multiply-add,
+fused multiply-add and both forms of minimum and maximum at each width.
+The standalone `libgcc.a` probe omits these math entry points.
+These are user-mode checks with prebuilt runtime helpers. They do not boot a board or rebuild
 the standard library.
 
 ### Compiler declarations and gate probes

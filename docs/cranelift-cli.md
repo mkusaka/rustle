@@ -683,8 +683,10 @@ A default `cargo test` includes enabled tests, doctests and ordinary examples.
 `--tests` selects enabled tests. Explicit `--doc` also includes Rust libraries
 marked `doctest = false`. For `cargo bench` and `--benches`, the launcher
 reads each selected package's benchmark settings from its manifest.
-In a workspace with no dependencies, build, check, test, bench, doc, fix,
-Clippy and nextest can also exclude targets with inactive `required-features` before choosing platforms.
+When every dependency is a workspace member, build, check, test, bench,
+doc, fix, Clippy and nextest can exclude targets with inactive
+`required-features` on packages that neither depend on nor are used by
+other members.
 For example, a separate board binary need not support the guest platform
 when running `cargo rustle test --workspace --test guest-check`.
 In automatic mode, a separate bare binary in another member does not
@@ -704,6 +706,13 @@ unselected bare examples. An unfiltered `cargo test` still builds ordinary
 examples. Enabling `-Zbindeps` on the command line or
 `unstable.bindeps = true` in Cargo configuration can still require Cargo's
 graph to identify binary artifacts in external dependencies.
+
+Cargo can ask for configuration and file names on every platform in a
+workspace, including those of unselected packages. To exercise its
+read-only query on each built-in platform, run
+`python3 tools/test-cargo-platforms.py "$root/bin/rustc" "$plugin" crates/cli/target/release/cargo-rustle`
+or pass `bin/rustle-cli.py` as the final argument. This tests platform discovery.
+A platform may still lack code generation or have different CPU features.
 
 If an offline vendor directory omits dev-dependencies, use
 `cargo rustle build --offline -Zavoid-dev-deps` or

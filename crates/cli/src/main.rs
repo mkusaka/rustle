@@ -509,12 +509,35 @@ fn short_value(arg: &str, key: char) -> Option<&str> {
         .strip_prefix(key)
 }
 
-fn independent_members(members: &[serde_json::Value]) -> bool {
-    members.iter().all(|p| {
-        p["dependencies"]
-            .as_array()
-            .is_some_and(|deps| deps.is_empty())
-    })
+// Only isolate packages with no incoming or outgoing dependency edges.
+// An external dependency may introduce unobserved edges in --no-deps metadata.
+fn independent_members(members: &[serde_json::Value]) -> std::collections::HashSet<&str> {
+    let mut names = members
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect::<std::collections::HashSet<_>>();
+    let paths = members
+        .iter()
+        .filter_map(|p| {
+            Some((
+                Path::new(p["manifest_path"].as_str()?).parent()?,
+                p["name"].as_str()?,
+            ))
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    for member in members {
+        let Some(deps) = member["dependencies"].as_array() else {
+            return Default::default();
+        };
+        for dep in deps {
+            let Some(name) = dep["path"].as_str().and_then(|s| paths.get(Path::new(s))) else {
+                return Default::default();
+            };
+            names.remove(*name);
+            names.remove(member["name"].as_str().unwrap_or_default());
+        }
+    }
+    names
 }
 
 // Metadata without dependency resolution still lists disabled binaries.
@@ -926,12 +949,11 @@ fn workspace_platforms(
     let tests = tests || default_test;
     let benches = benches || default_bench;
     let all_examples = all_examples || default_test;
-    // With no dependency edges, Cargo cannot unify features through
-    // another package. Keep that resolution with Cargo in other workspaces.
-    let local_features = matches!(
+    let isolated = independent_members(members);
+    let filter_features = matches!(
         action,
         "build" | "check" | "test" | "bench" | "doc" | "fix" | "nextest"
-    ) && independent_members(members);
+    );
     let mut count = 0;
     for package in members {
         let name = package["name"]
@@ -959,6 +981,7 @@ fn workspace_platforms(
         } else {
             None
         };
+        let local_features = filter_features && isolated.contains(name);
         if (restrict || local_features)
             && let Some(targets) = package["targets"].as_array()
             && !targets.iter().any(|t| {
@@ -1375,7 +1398,14 @@ fn classify_bare(
     };
     // Keep disabled candidates for run's ambiguity check. They cannot
     // supply CARGO_BIN_EXE_* in an independent workspace build.
-    let local_features = !running && !scan_all && independent_members(members);
+    let isolated = independent_members(members);
+    let local_features = |p: &serde_json::Value| {
+        !running
+            && !scan_all
+            && p["name"]
+                .as_str()
+                .is_some_and(|name| isolated.contains(name))
+    };
     let possible = || {
         members.iter().filter(|p| scan_all || selected(p)).any(|p| {
             let targets = p["targets"]
@@ -1389,7 +1419,7 @@ fn classify_bare(
             } else {
                 None
             };
-            let active = |t: &serde_json::Value| !local_features || enabled_bin(flags, p, t);
+            let active = |t: &serde_json::Value| !local_features(p) || enabled_bin(flags, p, t);
             let needs_bins = scan_all
                 || harnesses
                     && targets.iter().any(|t| {
@@ -1461,7 +1491,7 @@ fn classify_bare(
     };
     // Workspace-wide unification can include an unselected member's
     // dependency features even when Cargo builds just one package.
-    let multiple = !local_features && data["packages"].as_array().is_some_and(|p| p.len() > 1);
+    let multiple = data["packages"].as_array().is_some_and(|p| p.len() > 1);
     let mut roots = None;
     let mut found = false;
     let mut run_seen = false;
@@ -1508,7 +1538,7 @@ fn classify_bare(
                 let need_graph = target["required-features"]
                     .as_array()
                     .is_some_and(|features| {
-                        (multiple && !features.is_empty())
+                        (multiple && !local_features(p) && !features.is_empty())
                             || features
                                 .iter()
                                 .any(|f| f.as_str().is_some_and(|s| s.contains('/')))

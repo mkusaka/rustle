@@ -153,6 +153,12 @@ def main(compiler, plugin):
             "aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl",
             "aarch64-unknown-linux-ohos", "aarch64-unknown-freebsd",
             "aarch64-unknown-netbsd", "aarch64-unknown-openbsd", "aarch64-unknown-fuchsia",
+            "aarch64-kmc-solid_asp3", "aarch64-nintendo-switch-freestanding",
+            "aarch64-oe-linux-gnu", "aarch64-unknown-helenos",
+            "aarch64-unknown-illumos", "aarch64-unknown-l4re-uclibc",
+            "aarch64-unknown-managarm-mlibc", "aarch64-unknown-nto-qnx700",
+            "aarch64-unknown-nto-qnx710", "aarch64-unknown-nto-qnx710_iosock",
+            "aarch64-unknown-qnx", "aarch64-unknown-redox",
         )
         for hard in targets:
             for backend in ("llvm", plugin):

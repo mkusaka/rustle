@@ -1,4 +1,5 @@
 """Run bare-metal ARM64 and RV64 scalar arithmetic with soft-float runtime helpers."""
+from fractions import Fraction
 import math
 import operator
 import os
@@ -113,11 +114,17 @@ pub extern "C" fn {name}(x: {src}) -> {dst} {{ {expr} }}
     # Round integer inputs directly to the destination precision. Going
     # through a Python double first could round a 64-bit integer twice.
     def rounded(x, width):
-        shift = max(0, abs(x).bit_length() - {16: 11, 32: 24, 64: 53}[width])
+        shift = max(0, abs(x).bit_length() - {16: 11, 32: 24, 64: 53, 128: 113}[width])
         q, r = divmod(abs(x), 1 << shift)
         twice = 2 * r
         if twice > 1 << shift or (twice == 1 << shift and q & 1):
             q += 1
+        if width == 128:
+            if q == 0:
+                return 0
+            power = q.bit_length() - 1
+            fraction = (q - (1 << power)) << (112 - power) if power <= 112 else 0
+            return (int(x < 0) << 127) | ((power + shift + 16383) << 112) | fraction
         return bits((-q if x < 0 else q) << shift, width)
 
     for width, fmt in ((16, "<e"), (32, "<f"), (64, "<d")):
@@ -144,6 +151,35 @@ pub extern "C" fn {name}(x: {src}) -> {dst} {{ {expr} }}
                 if n == 64 and not signed:
                     ints += [(1 << 63) + (1 << 39) + k for k in (-1, 0, 1)]
                 probe(name, f"f{width}", [(x, rounded(x, width)) for x in ints])
+    quad_rng = random.Random(128)
+    quad_sign = 1 << 127
+    quad_inf = 32767 << 112
+    values = {0, 1, (1 << 112) - 1, quad_inf, quad_inf + 1, quad_sign - 1}
+    for exp in range(-1, 130):
+        base = (exp + 16383) << 112
+        values.update((base - 1, base, base + 1, base + quad_rng.getrandbits(112)))
+    values.update([x | quad_sign for x in values])
+
+    def trunc_quad(raw):
+        mag = raw & (quad_sign - 1)
+        if mag > quad_inf:
+            return 0
+        if mag >= 16511 << 112:
+            n = 1 << 128
+        else:
+            significand = (1 << 112) | (mag & ((1 << 112) - 1))
+            n = (significand << 16) >> (16511 - (mag >> 112))
+        return -n if raw & quad_sign else n
+
+    for n in (8, 16, 32, 64, 128):
+        for signed in (False, True):
+            lo = -(1 << (n - 1)) if signed else 0
+            hi = (1 << (n - int(signed))) - 1
+            name = ("i" if signed else "u") + str(n)
+            expected = [(x, min(hi, max(lo, trunc_quad(x)))) for x in sorted(values)]
+            probe("f128", name, expected)
+            ints = [lo, lo + 1, hi - 1, hi, 0, 1, *[quad_rng.randint(lo, hi) for _ in range(64)]]
+            probe(name, "f128", [(x, rounded(x, 128)) for x in ints])
     casts = count
     source += "#[rustc_intrinsic] fn fabs<T>(x: T) -> T;\n"
     for width, fraction in ((16, 10), (32, 23), (64, 52), (128, 112)):
@@ -184,6 +220,36 @@ pub extern "C" fn {name}(x: {src}) -> {dst} {{ {expr} }}
             pairs = [(raw, bits(math.copysign(function(x), x), width) if math.isfinite(x) else raw)
                      for raw, x in floats if not math.isnan(x)]
             probe(ty, ty, pairs, op, f"{op}(x)")
+
+    # Decode binary128 as exact rationals. Include half-way values and
+    # immediate neighbours on either side of the 64-bit word boundary.
+    values = {0, 1, (1 << 112) - 1, 32767 << 112}
+    for exponent in range(-2, 114):
+        base = (16383 + exponent) << 112
+        values.update((base - 1, base, base + 1, base + rng.getrandbits(112)))
+        if 0 <= exponent < 112:
+            half = 1 << (111 - exponent)
+            for n in (1, 3):
+                values.update(base + n * half + delta for delta in (-1, 0, 1))
+
+    def rounded_quad(raw, op):
+        sign, mag = raw & (1 << 127), raw & ((1 << 127) - 1)
+        exp = mag >> 112
+        if exp >= 16383 + 112:
+            return raw
+        significand = (mag & ((1 << 112) - 1)) + ((1 << 112) if exp else 0)
+        x = Fraction(significand, 1 << (16383 + 112 - max(exp, 1)))
+        integer = abs(modes[op](-x if sign else x))
+        if not integer:
+            return sign
+        power = integer.bit_length() - 1
+        fraction = (integer - (1 << power)) << (112 - power)
+        return sign | ((16383 + power) << 112) | fraction
+
+    values.update([x | (1 << 127) for x in values])
+    for op in modes:
+        cases = [(x, rounded_quad(x, op)) for x in sorted(values)]
+        probe("f128", "f128", cases, op, f"{op}(x)")
     return source, asm, (casts, signs, count - casts - signs)
 
 
@@ -218,7 +284,7 @@ def quad_call(arm, name, a, b, expected, boolean):
     return data
 
 
-def fixture(arm):
+def fixture(arm, with_math):
     source = "#![feature(f16, f128, intrinsics)]\n" + BASE
     source += """
 #[lang = "legacy_receiver"] pub trait LegacyReceiver {}
@@ -243,6 +309,12 @@ impl Copy for f64 {}
         params = "" if op == "neg" else "<Rhs = Self>"
         args = "" if op == "neg" else ", rhs: Rhs"
         source += f'#[lang = "{op}"] pub trait {op.title()}{params} {{ type Output; fn {op}(self{args}) -> Self::Output; }}\n'
+    if with_math:
+        source += """
+#[rustc_intrinsic] fn sqrt<T>(x: T) -> T;
+#[rustc_intrinsic] fn fma<T>(x: T, y: T, z: T) -> T;
+#[rustc_intrinsic] fn fmuladd<T>(x: T, y: T, z: T) -> T;
+"""
     for ty, fmt in (("f16", "e"), ("f32", "f"), ("f64", "d"), ("f128", None)):
         def bits(value):
             return int.from_bytes(struct.pack("<" + fmt, value), "little")
@@ -294,6 +366,38 @@ pub extern "C" fn probe_{name}_{ty}(x: {ty}, y: {ty}) -> {ty} {{ {expr} }}
             if name == "mul" and ty != "f128":
                 tiny = 2.0 ** {"f16": -24, "f32": -149, "f64": -1074}[ty]
                 check(name, tiny, 2.0, 2.0 * tiny)
+        if with_math:
+            for name in ("sqrt", "fma", "fmuladd"):
+                expr = "sqrt(x)" if name == "sqrt" else f"{name}(x, y, -1.0)"
+                source += f"""
+#[unsafe(no_mangle)]
+pub extern "C" fn probe_{name}_{ty}(x: {ty}, y: {ty}) -> {ty} {{ {expr} }}
+"""
+                if name == "sqrt":
+                    check(name, 2.25, 0.0, 1.5)
+                    check(name, -0.0, 0.0, -0.0)
+                    check(name, math.inf, 0.0, math.inf)
+                else:
+                    check(name, 6.0, 2.0, 11.0)
+                    if name == "fma" and ty != "f128":
+                        # The product alone rounds to one. Fusing retains the residual.
+                        delta = 2.0 ** {"f16": -6, "f32": -13, "f64": -27}[ty]
+                        check(name, 1.0 + delta, 1.0 - delta, -(delta * delta))
+            for name in ("minimum", "maximum", "minimum_number_nsz_", "maximum_number_nsz_"):
+                source += f"""
+#[rustc_intrinsic] fn {name}{ty}(x: {ty}, y: {ty}) -> {ty};
+#[unsafe(no_mangle)]
+pub extern "C" fn probe_{name}_{ty}(x: {ty}, y: {ty}) -> {ty} {{ {name}{ty}(x, y) }}
+"""
+                minimum = name.startswith("min")
+                check(name, 5.0, -2.0, -2.0 if minimum else 5.0)
+                check(name, -2.0, 5.0, -2.0 if minimum else 5.0)
+                if name.endswith("nsz_"):
+                    check(name, math.nan, 1.0, 1.0)
+                    check(name, 1.0, math.nan, 1.0)
+                else:
+                    check(name, -0.0, 0.0, -0.0 if minimum else 0.0)
+                    check(name, 0.0, -0.0, -0.0 if minimum else 0.0)
         for trait, methods in (("PartialEq", (("eq", "=="), ("ne", "!="))),
                                ("PartialOrd", (("lt", "<"), ("le", "<="), ("gt", ">"), ("ge", ">=")))):
             source += f"impl {trait} for {ty} {{\n"
@@ -344,7 +448,9 @@ def main(compiler, backend, target, runtime):
     arm = target in ("aarch64-unknown-none-softfloat", "aarch64v8r-unknown-none-softfloat")
     if not arm and target not in ("riscv64im-unknown-none-elf", "riscv64imac-unknown-none-elf"):
         raise SystemExit(f"unsupported test target: {target}")
-    source, count, assembly = fixture(arm)
+    # The standalone RV64IM libgcc archive lacks the math entry points.
+    with_math = Path(runtime).name != "libgcc.a"
+    source, count, assembly = fixture(arm, with_math)
     prefix = "aarch64-linux-gnu-" if arm else "riscv64-linux-gnu-"
     assembler = [] if arm else ["-march=rv64im", "-mabi=lp64"]
     runner = ["qemu-aarch64"] if arm else ["qemu-riscv64", "-cpu", "sifive-e51"]
@@ -361,7 +467,9 @@ def main(compiler, backend, target, runtime):
                 f"-Copt-level={level}", "-Aunused-variables", "-o", "math.o", "-", input=source)
             run(prefix + "ld", "--gc-sections", "--no-relax", "-o", "probe", "entry.o", "math.o", runtime)
             run(*runner, "./probe")
-            print(f"{target} O{level} scalar arithmetic, comparisons, {count[0]} casts, {count[1]} sign and {count[2]} rounding checks passed", flush=True)
+            math_note = " and math intrinsics" if with_math else ""
+            print(f"{target} O{level} scalar arithmetic{math_note}, comparisons, "
+                  f"{count[0]} casts, {count[1]} sign and {count[2]} rounding checks passed", flush=True)
 
 
 if __name__ == "__main__":
