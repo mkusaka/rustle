@@ -62,8 +62,8 @@ def main(compiler, plugin):
     linker = "aarch64-linux-gnu-ld"
     with tempfile.TemporaryDirectory() as tmp:
         for engine in ("llvm", plugin):
-            # Disable external runtime dispatch for the freestanding LLVM control.
-            extra = ["-Ctarget-feature=-outline-atomics"] if engine == "llvm" else []
+            # Disable external runtime dispatch on both freestanding links.
+            extra = ["-Ctarget-feature=-outline-atomics"]
             subprocess.run([compiler, "--crate-type=lib", "--edition=2024", "-O",
                             "--target=aarch64-unknown-linux-gnu", "-Cpanic=abort",
                             "-Zcodegen-backend=" + engine, "-Clinker=" + linker, *extra,

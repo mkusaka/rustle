@@ -16,7 +16,7 @@ def main(compiler, backend, rv64=False):
     target = "riscv64gc-unknown-linux-gnu" if rv64 else "aarch64-unknown-linux-gnu"
     flags = [compiler, "--target=" + target, "-Zunstable-options", "-Awarnings"]
     settings = RV_SETTINGS if rv64 else ARM_SETTINGS
-    enabled = settings if rv64 else settings | ARM_INTRINSICS
+    enabled = settings if rv64 else settings | ARM_INTRINSICS | {"outline-atomics"}
 
     def query(plugin, what, *options):
         return subprocess.check_output(

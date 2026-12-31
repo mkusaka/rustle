@@ -73,6 +73,14 @@ const RUSTLE_AARCH64_INTRINSICS: &[&str] = &[
     "fcma", "fhm", "frintts", "jsconv", "faminmax", "bf16", "lut", "fp8",
 ];
 
+fn rustle_outline_runtime(sess: &EarlySession) -> bool {
+    matches!(sess.opts.target_triple.to_string().as_str(),
+        "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl"
+        | "aarch64-linux-android" | "aarch64-oe-linux-gnu"
+        | "aarch64-unknown-freebsd" | "aarch64-unknown-openbsd"
+        | "aarch64-pc-windows-gnullvm" | "aarch64-pc-windows-msvc")
+}
+
 fn rustle_aarch64_features(sess: &EarlySession, defaults: &[Symbol]) -> UnordSet<Symbol> {
     // Restrict the pinned compiler's CPU defaults to supported operations.
     // rustc expands architectural revisions and applies ordered user toggles.
@@ -139,12 +147,9 @@ fn rustle_aarch64_features(sess: &EarlySession, defaults: &[Symbol]) -> UnordSet
         .chain(RUSTLE_AARCH64_FLAGS.iter().map(|&(rust, _)| rust))
         .map(Symbol::intern)
         .filter(|sym| features.contains(sym))
-        // Dispatch through the standard AArch64 runtime only on an
-        // explicit request for one of the tested Linux ABIs.
-        .chain((matches!(sess.opts.target_triple.to_string().as_str(),
-                    "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl")
-            && sess.opts.cg.target_feature.split(',').any(|f| f == "+outline-atomics")
-            && features.contains(&Symbol::intern("outline-atomics")))
+        // Respect the target specification and ordered + / - overrides.
+        // compiler-builtins uses this cfg to include the dispatch helpers.
+        .chain((rustle_outline_runtime(sess) && features.contains(&Symbol::intern("outline-atomics")))
             .then(|| Symbol::intern("outline-atomics")))
         // rustc requires these ABI features to be enabled together.
         .chain(features.contains(&sym::neon).then(|| Symbol::intern("fp-armv8")))

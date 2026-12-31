@@ -233,7 +233,8 @@ fn rustle_print_target(
                 // Match rustle_aarch64_features. Whole CPU revisions and
                 // unsupported extensions must stay out of the advertised set.
                 .filter(|name| arch != Arch::AArch64 || mapped(name)
-                    || RUSTLE_AARCH64_INTRINSICS.contains(name))
+                    || RUSTLE_AARCH64_INTRINSICS.contains(name)
+                    || (*name == "outline-atomics" && rustle_outline_runtime(sess)))
                 .chain(
                     rustc_target::target_features::RUSTC_SPECIFIC_FEATURES
                         .iter()

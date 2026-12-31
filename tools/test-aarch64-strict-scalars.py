@@ -29,7 +29,16 @@ def scalars():
         yield prefix, width, None
 
 
-def fixture():
+RECORDS = {6: 2, 12: 4, 24: 8, 32: 8}
+
+
+def records(strict):
+    # Odd lengths exercise byte-only copies in strict mode. Unrestricted
+    # targets can use an external memcpy for those lengths.
+    return {**RECORDS, **({17: 1, 31: 1} if strict else {})}
+
+
+def fixture(strict=False):
     lines = ["#![feature(f16, f128, intrinsics)]", fpcr["BASE"].decode(), """
 #[lang = "freeze"] pub unsafe trait Freeze {}
 #[lang = "unpin"] pub trait Unpin {}
@@ -98,6 +107,16 @@ impl Copy for Pair {}
 #[repr(C, packed)] pub struct Mixed { pad:u8, pair:Pair, wide:u128 }
 #[unsafe(no_mangle)] pub extern "C" fn send_copy_pair(dst:&mut Mixed, src:&Mixed) { dst.pair = src.pair; }
 #[unsafe(no_mangle)] pub extern "C" fn send_copy_wide(dst:&mut Mixed, src:&Mixed) { dst.wide = src.wide; }
+""")
+    for size, align in records(strict).items():
+        fields = ",".join([f"u{8 * align}"] * (size // align))
+        lines.append(f"""
+#[repr(C)] pub struct Block{size}({fields});
+impl Copy for Block{size} {{}}
+#[repr(C, packed)] pub struct Packed{size}(u8, Block{size});
+#[unsafe(no_mangle)] pub extern "C" fn send_block{size}(d:&mut Packed{size}, s:&Packed{size}) {{
+    d.1 = s.1;
+}}
 """)
     return "\n".join(lines).encode()
 
@@ -190,7 +209,7 @@ def check(cpu, addresses, width, offset, store, kind, strict, prefix, apple=Fals
     return count
 
 
-def check_copy(cpu, addresses, name, offset, strict):
+def check_copy(cpu, addresses, name, offset, strict, size=16):
     # Sweep both source and destination alignments. The odd multiplier
     # makes the two addresses follow different permutations.
     initial = cpu.context_save()
@@ -198,13 +217,13 @@ def check_copy(cpu, addresses, name, offset, strict):
     hook = cpu.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
                         lambda cpu, op, addr, size, value, ctx: accesses.append((op, addr, size)),
                         begin=DATA, end=DATA + 127)
-    for skew in range(16):
-        dst = skew
-        src = 64 + (skew * 5 + 1) % 16
+    for skew in range(32):
+        dst = skew % 16
+        src = 64 + (skew * 5 + skew // 16) % 16
         expected = bytearray(range(128))
         cpu.context_restore(initial)
         cpu.mem_write(DATA, bytes(expected))
-        expected[dst + offset:dst + offset + 16] = expected[src + offset:src + offset + 16]
+        expected[dst + offset:dst + offset + size] = expected[src + offset:src + offset + size]
         cpu.reg_write(UC_ARM64_REG_X0, DATA + dst)
         cpu.reg_write(UC_ARM64_REG_X1, DATA + src)
         accesses.clear()
@@ -221,11 +240,11 @@ def check_copy(cpu, addresses, name, offset, strict):
                         raise AssertionError((name, skew, accesses))
                     touched.extend(range(address, address + length))
             start = DATA + base + offset
-            if sorted(touched) != list(range(start, start + 16)):
+            if sorted(touched) != list(range(start, start + size)):
                 raise AssertionError((name, skew, "copy coverage", accesses))
     cpu.hook_del(hook)
     cpu.context_restore(initial)
-    return 16
+    return 32
 
 
 def main(compiler, plugin, linker="aarch64-linux-gnu-ld"):
@@ -241,7 +260,7 @@ def main(compiler, plugin, linker="aarch64-linux-gnu-ld"):
         soft = target.endswith("-softfloat")
         for level in (0, 3):
             opts = ["-Ctarget-feature=" + flags] if flags else []
-            cpu, addresses = fpcr["link"](compiler, plugin, linker, target, level, fixture(), "read_16", opts)
+            cpu, addresses = fpcr["link"](compiler, plugin, linker, target, level, fixture(strict), "read_16", opts)
             count = sum(check(cpu, addresses, w, offset, store, kind, strict, prefix, soft=soft)
                         for prefix, w, offset in scalars() for store in (False, True)
                         for kind in ("", "unaligned", "repeat", "discard")
@@ -249,6 +268,8 @@ def main(compiler, plugin, linker="aarch64-linux-gnu-ld"):
             count += sum(check(cpu, addresses, 128, 0, store, "", strict, "fat") for store in (False, True))
             count += check_copy(cpu, addresses, "send_copy_pair", 1, strict)
             count += check_copy(cpu, addresses, "send_copy_wide", 17, strict)
+            for size in records(strict):
+                count += check_copy(cpu, addresses, f"send_block{size}", 1, strict, size)
             print(f"{target} {flags or 'defaults'} O{level}: {count} field accesses passed", flush=True)
 
 

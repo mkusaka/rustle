@@ -7,20 +7,22 @@ fn rustle_outline_atomics(fx: &FunctionCx<'_, '_, '_>) -> bool {
 // Compiler-builtins uses four suffixes for the AArch64 runtime helpers.
 // CAS has one instruction for both outcomes, so combine the requirements
 // of the success and failure paths. Sequential consistency uses acq_rel.
-fn rustle_outline_order(intrinsic: Symbol, args: GenericArgs<'_>) -> &'static str {
+fn rustle_outline_order(intrinsic: Symbol, args: GenericArgs<'_>) -> (&'static str, bool) {
     use rustc_middle::ty::consts::AtomicOrdering::*;
-    let order = |i| match args.const_at(i).to_value().to_branch()[0].to_leaf().to_atomic_ordering() {
-        Relaxed => 0,
-        Acquire => 1,
-        Release => 2,
-        AcqRel | SeqCst => 3,
+    let order = |i| args.const_at(i).to_value().to_branch()[0].to_leaf().to_atomic_ordering();
+    let (success, failure) = match intrinsic {
+        sym::atomic_cxchg | sym::atomic_cxchgweak => (order(1), order(2)),
+        sym::atomic_xchg => (order(1), Relaxed),
+        _ => (order(2), Relaxed),
     };
-    let bits = match intrinsic {
-        sym::atomic_cxchg | sym::atomic_cxchgweak => order(1) | order(2),
-        sym::atomic_xchg => order(1),
-        _ => order(2),
+    let seq = matches!(success, SeqCst) || matches!(failure, SeqCst);
+    let suffix = match (success, failure) {
+        (SeqCst | AcqRel, _) | (_, SeqCst) | (Release, Acquire) => "acq_rel",
+        (Acquire, _) | (_, Acquire) => "acq",
+        (Release, _) => "rel",
+        _ => "relax",
     };
-    ["relax", "acq", "rel", "acq_rel"][bits]
+    (suffix, seq)
 }
 
 fn rustle_outline_call(
@@ -42,11 +44,30 @@ fn rustle_outline_call(
         _ => unreachable!(),
     };
     let ty = fx.bcx.func.dfg.value_type(value);
-    let order = rustle_outline_order(intrinsic, args);
+    let (order, seq) = rustle_outline_order(intrinsic, args);
     let name = format!("__aarch64_{op}{}_{order}", ty.bytes());
-    let values = if let Some(old) = expected { vec![old, value, ptr] } else { vec![value, ptr] };
-    let params = values.iter().map(|&v| AbiParam::new(fx.bcx.func.dfg.value_type(v))).collect();
-    fx.lib_call(&name, params, vec![AbiParam::new(ty)], &values)[0]
+    let old = if ty == types::I128 && fx.tcx.sess.target.is_like_windows {
+        // Windows' generic i128 libcall adjustment uses indirect inputs
+        // and a vector result. ARM64 CAS16 instead consumes x0..x4 and
+        // returns the old pair in x0:x1, just like the ELF routine.
+        let (a, b) = fx.bcx.ins().isplit(expected.unwrap());
+        let (c, d) = fx.bcx.ins().isplit(value);
+        let word = AbiParam::new(types::I64);
+        let (lo, hi) = {
+            let pair = fx.lib_call(&name, vec![word; 5], vec![word; 2], &[a, b, c, d, ptr]);
+            (pair[0], pair[1])
+        };
+        fx.bcx.ins().iconcat(lo, hi)
+    } else {
+        let values = if let Some(old) = expected { vec![old, value, ptr] } else { vec![value, ptr] };
+        let params = values.iter().map(|&v| AbiParam::new(fx.bcx.func.dfg.value_type(v))).collect();
+        fx.lib_call(&name, params, vec![AbiParam::new(ty)], &values)[0]
+    };
+    if seq && fx.tcx.sess.target.env == rustc_target::spec::Env::Msvc {
+        // MSVC follows a sequentially consistent RMW with DMB ISH.
+        fx.bcx.ins().fence();
+    }
+    old
 }
 
 fn rustle_arm64_atomic(fx: &FunctionCx<'_, '_, '_>) -> bool {

@@ -163,10 +163,11 @@ replace("RustleStackFix::Pad(_) => { incoming.remove(index); }",
                 slot.offset_i64(fx, 8).store(fx, zero, MemFlagsData::trusted());
                 incoming[index] = slot.load(fx, types::I8X16, MemFlagsData::trusted());
             }
-            RustleStackFix::StackWord(types::F32) => {
+            RustleStackFix::StackWord(ty @ (types::F16 | types::F32)) => {
                 let word = codegen_bitcast(fx, types::I64, incoming[index]);
-                let bits = fx.bcx.ins().ireduce(types::I32, word);
-                incoming[index] = codegen_bitcast(fx, types::F32, bits);
+                let narrow = if ty == types::F16 { types::I16 } else { types::I32 };
+                let bits = fx.bcx.ins().ireduce(narrow, word);
+                incoming[index] = codegen_bitcast(fx, ty, bits);
             }
             RustleStackFix::StackWord(ty) => {
                 incoming[index] = fx.bcx.ins().ireduce(ty, incoming[index]);
@@ -342,6 +343,7 @@ replace('Float::F16B => bug!("f16b is not supported by the Cranelift codegen bac
             Float::F16B if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
                 || (tcx.sess.target.arch == rustc_target::spec::Arch::RiscV64
                     && tcx.sess.target.llvm_abiname == rustc_target::spec::LlvmAbi::Lp64d)
-                || crate::rustle_aarch64_fp_abi(tcx.sess) => types::F16,
+                || crate::rustle_aarch64_fp_abi(tcx.sess)
+                || (crate::rustle_be8(tcx.sess) && !crate::rustle_be8_strict(tcx.sess)) => types::F16,
             Float::F16B => tcx.dcx().fatal("Cranelift does not support f16b on this target"),""")
 source.write_text(text)

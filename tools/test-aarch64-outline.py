@@ -63,11 +63,13 @@ def probe():
 
 def test(compiler, plugin, target, features, directory):
     args = [compiler, f"-Zcodegen-backend={plugin}", f"--target={target}", "--edition=2024",
-            f"-Ctarget-feature={features}", "-Cpanic=abort", "-Ccodegen-units=1",
+            "-Cpanic=abort", "-Ccodegen-units=1",
             "-Clinker=aarch64-linux-gnu-gcc", "-Clink-arg=-fuse-ld=bfd"]
-    enabled = features == "+outline-atomics"
+    if features:
+        args.append(f"-Ctarget-feature={features}")
+    enabled = features in ("", "+outline-atomics")
     cfg = subprocess.check_output(args + ["--print=cfg"], text=True)
-    if ('target_feature="outline-atomics"' in cfg.splitlines()) != features.startswith("+"):
+    if ('target_feature="outline-atomics"' in cfg.splitlines()) != (features != "-outline-atomics"):
         raise AssertionError(features)
     subprocess.run([*args, "--crate-name=probe", "--emit=obj,link", "-"],
                    text=True, input=probe(), cwd=directory, check=True, timeout=120)
@@ -85,7 +87,7 @@ def test(compiler, plugin, target, features, directory):
                        check=True, timeout=60)
     subprocess.run(["qemu-aarch64", "-cpu", "max", "./probe", "lse"], cwd=directory,
                    check=True, timeout=60)
-    print(target, features, len(actual), "external atomic helpers, execution passed")
+    print(target, features or "default", len(actual), "external atomic helpers, execution passed")
 
 
 def check_other_targets(compiler, plugin, directory):
@@ -109,6 +111,6 @@ def check_other_targets(compiler, plugin, directory):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         for libc in ("gnu", "musl"):
-            for features in ("+outline-atomics", "-outline-atomics", "+outline-atomics,+lse"):
+            for features in ("", "+outline-atomics", "-outline-atomics", "+outline-atomics,+lse"):
                 test(*sys.argv[1:], f"aarch64-unknown-linux-{libc}", features, directory)
         check_other_targets(*sys.argv[1:], directory)

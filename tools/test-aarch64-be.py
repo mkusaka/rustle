@@ -21,6 +21,7 @@ impl Copy for u8 {}
 impl Copy for f32 {}
 """
 records = base + b"""
+#[lang="f16b"] #[repr(transparent)] pub struct BFloat(u16);
 #[repr(C)] pub struct Word(u32, u16, u16);
 #[repr(C)] pub struct Pair(u32, u16, u16, u64);
 #[repr(C)] pub struct Three(u8, u8, u8);
@@ -28,6 +29,12 @@ records = base + b"""
 #[repr(C)] pub struct Tail(u32, u32, u32);
 """
 provider = records.replace(b"rustle_identity", b"provider_identity") + b"""
+#[unsafe(no_mangle)] pub extern "C" fn bfloat(
+    a: BFloat, _: BFloat, _: BFloat, _: BFloat, _: BFloat, _: BFloat, _: BFloat, h: BFloat,
+    i: BFloat, selector: u8,
+) -> BFloat {
+    match selector { 0 => a, 1 => h, _ => i }
+}
 #[unsafe(no_mangle)] pub static mut DATA: u64 = 0x1020304050607080;
 #[unsafe(no_mangle)] pub unsafe extern "C" fn swap(
     a: u8, p: *mut u64, c: u32, d: u64, e: u16, f: u32, g: u16,
@@ -106,6 +113,8 @@ provider = records.replace(b"rustle_identity", b"provider_identity") + b"""
 caller = records + b"""
 unsafe extern "C" {
     static mut DATA: u64;
+    fn bfloat(a: BFloat, b: BFloat, c: BFloat, d: BFloat, e: BFloat, f: BFloat, g: BFloat,
+              h: BFloat, i: BFloat, selector: u8) -> BFloat;
     fn compact(x: Three, y: Half) -> Tail;
     fn fragment(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, x: Tail, last: Half) -> Three;
     fn flip(x: Word) -> Word;
@@ -125,6 +134,16 @@ unsafe extern "C" {
     out: *mut u32, small: *mut f32, large: *mut f64, copy: *mut f32,
     wide: *mut f64, narrow: *mut f32, pair: *mut Pair,
 ) -> u64 {
+    // Preserve NaN payloads and signed zero in h0, h7 and the right-justified stack slot.
+    macro_rules! bf {
+        ($index:expr) => {
+            bfloat(BFloat(0x7fa1), BFloat(1), BFloat(2), BFloat(3), BFloat(4), BFloat(5),
+                   BFloat(6), BFloat(0x8000), BFloat(0xffc5), $index).0
+        }
+    }
+    match bf!(0) { 0x7fa1 => {}, _ => return 51 }
+    match bf!(1) { 0x8000 => {}, _ => return 52 }
+    match bf!(2) { 0xffc5 => {}, _ => return 53 }
     let tail = compact(Three(0x91, 0x72, 0xf3), Half(0xc7d6, 0xa9b8));
     let sample = fragment(1, 2, 3, 4, 5, 6, 7, tail, Half(0x9371, 0x46bc));
     match sample.0 { 0x91 => {}, _ => return 41 }

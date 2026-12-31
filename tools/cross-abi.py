@@ -354,6 +354,15 @@ after("pointer.rs", "    pub(crate) fn store(self, fx: &mut FunctionCx<'_, '_, '
             self.rustle_scalar_transfer(fx, ty, flags, Some(value));
             return;
         }""")
+# Aggregate copies lower directly to CLIF, bypassing Pointer::load/store.
+after("value_and_place.rs", """                        let src_layout = from.1;
+                        let size = dst_layout.size.bytes();""", """
+                        if (2..=32).contains(&size)
+                            && Pointer::rustle_strict_scalar(fx, types::I64, flags)
+                        {
+                            Pointer::rustle_strict_copy(fx, from_addr, to_addr, size, flags);
+                            return;
+                        }""")
 with (src / "pointer.rs").open("a") as out:
     out.write("\n" + Path(__file__).with_name("aarch64-strict.rs").read_text())
 
@@ -388,6 +397,10 @@ after("abi/mod.rs", """fn rustle_stack_signature<'tcx>(
         && (abi.c_variadic || !matches!(abi.conv, CanonAbi::C | CanonAbi::Rust)
             || abi.args.iter().chain(std::iter::once(&abi.ret)).any(|arg| match arg.mode {
                 PassMode::Ignore => false,
+                PassMode::Direct(_) if matches!(arg.layout.backend_repr,
+                    rustc_abi::BackendRepr::Scalar(s)
+                        if s.primitive() == rustc_abi::Primitive::Float(rustc_abi::Float::F16B)) =>
+                    crate::rustle_be8_strict(tcx.sess),
                 PassMode::Direct(_) if matches!(arg.layout.ty.kind(),
                     ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) => crate::rustle_be8_strict(tcx.sess),
                 PassMode::Direct(_) => arg.layout.size.bytes() > 8 || !matches!(arg.layout.ty.kind(),
@@ -429,7 +442,7 @@ after("base.rs", "    fx.bcx.seal_all_blocks();", """
         let func = &fx.bcx.func;
         let dfg = &func.dfg;
         let scalar = |ty: cranelift_codegen::ir::Type| {
-            (ty.is_int() && ty.bytes() <= 8) || (!strict && matches!(ty, types::F32 | types::F64))
+            (ty.is_int() && ty.bytes() <= 8) || (!strict && matches!(ty, types::F16 | types::F32 | types::F64))
         };
         if dfg.values().any(|v| !scalar(dfg.value_type(v)))
             || dfg.signatures.values().any(|s| (s.returns.len() > 1

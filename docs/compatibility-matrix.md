@@ -1130,6 +1130,18 @@ helpers on normal exits and direct and indirect C tail transfers.
 It executes the guarded functions with glibc under PIE and static
 linking at optimization levels 0 and 3.
 
+### RV64 packed scalar and aggregate fields
+
+Without the unaligned-scalar-mem feature, RV64 checks the address before
+issuing a wide scalar load or store. Misaligned fields use a byte transfer
+through aligned storage. Run `python3 tools/test-riscv64-packed.py RUSTC PLUGIN`
+with Unicorn, pyelftools and GNU RISC-V binutils. The probe checks every
+access for natural alignment and verifies exact source and destination
+byte coverage across all 64 pairs of offsets modulo eight. Ten field types
+at O0 and O3 on RV64GC GNU, RV64GC musl, RV64IM and RV64IMAC give 5,120
+transfers. These are ordinary packed assignments, separate from volatile
+and atomic accesses.
+
 ### RV64 GNU and musl volatile transfers
 
 [The RV64 volatile probe](../tools/test-riscv64-volatile.py) links the
@@ -1150,13 +1162,35 @@ guarantee of atomicity or device-specific ordering.
 
 ### AArch64 outlined atomic operations
 
-[The outline probe](../tools/test-aarch64-outline.py) checks GNU and
-musl Linux with `-Ctarget-feature=+outline-atomics`. It inspects the
-100 expected helper symbols, then exercises the linked program under
-QEMU on a Cortex-A53 and a CPU with LSE. With `-outline-atomics` or
-with LSE enabled, the probe requires zero calls to those helpers.
-Separate object checks keep 16-byte compare-exchange inline for
-Fuchsia and UEFI.
+[The outline probe](../tools/test-aarch64-outline.py) checks the defaults
+and explicit `-Ctarget-feature=+outline-atomics` on Linux GNU and musl.
+It verifies 100 helper names and exercises the linked program on QEMU
+Cortex-A53 and MAX. With `-outline-atomics` or LSE enabled it requires
+zero calls to those helpers. Separate object checks keep 16-byte
+compare-exchange inline for Fuchsia and UEFI.
+
+[The ELF ABI probe](../tools/test-aarch64-outline-elf.py) checks Android,
+OE Linux GNU, FreeBSD and OpenBSD objects. It links their 16-byte
+compare-exchange and 8-byte fetch-add calls against the same GNU/Linux
+Rust runtime and exercises both CPU paths in Unicorn. This verifies
+the calling convention and results. It does not test native OS startup,
+linking against each platform's sysroot or CPU detection on real devices.
+
+[The Windows COFF probe](../tools/test-aarch64-outline-coff.py) checks
+GNU-LLVM and MSVC with all five memory orderings. For 16-byte CAS the
+expected and replacement words occupy x0 through x3, x4 points at the
+object and x0 and x1 carry the old value back. The MSVC sequentially
+consistent path also requires a barrier after the call. The probe
+relocates COFF callers against GNU/Linux Rust helpers in Unicorn. This
+covers register use, results and fence counts. Native Windows linking
+and concurrent execution remain separate checks.
+
+The pinned `compiler-builtins` crate includes its AArch64 dispatch module
+when `target_feature="outline-atomics"` is set. Its initial path works on
+baseline ARMv8.0. In standard-library builds with Rust builtins and no
+global LSE requirement, the `std` initializer can switch to LSE after
+detecting CPU support. Freestanding links must supply the helper symbols
+or pass `-Ctarget-feature=-outline-atomics`.
 
 ### RV64 GNU/Linux 128-bit atomic intrinsics
 
@@ -1461,7 +1495,13 @@ verify the same cases without invoking LLVM on the candidate host.
 On little-endian AArch64, a potentially unaligned scalar load or store
 through the backend's pointer helper checks its runtime address when
 strict alignment is enabled. The aligned path keeps the native transfer.
-The misaligned path moves bytes through an aligned stack slot. Explicit
+The misaligned path moves bytes through an aligned stack slot.
+For aggregate copies of 2 to 32 bytes, the backend checks both
+addresses before choosing a transfer width. It reads every chunk
+before writing the destination. The probe checks 6-, 12-, 24- and
+32-byte records, plus 17- and 31-byte records in strict mode. The
+[packed SIMD probe](../tools/test-aarch64-packed-simd.py) checks eight
+vector shapes and every offset within a 16-byte range. Explicit
 `-Ctarget-feature=+strict-align` and `-Ctarget-feature=-strict-align`
 override the target default in command-line order.
 
@@ -1507,6 +1547,13 @@ operations, including overlapping and identical ranges for moves,
 zero-length transfers, and element sizes of 0, 1, 3, 4 and 16 bytes.
 It runs at O0 and O3 on GNU/Linux, Fuchsia, Armv8-R, both bare-metal
 soft-float targets, macOS and the MSVC and GNU Windows targets.
+
+Indirect volatile aggregate loads and stores larger than 16 bytes
+use the overlap-aware byte loop. The probe discards one read before
+returning a second result and checks 17-, 24-, 64- and 257-byte
+records. It also checks a volatile load followed by a volatile store
+at the same address and at partially overlapping addresses in both
+directions, including unaligned variants.
 
 ### AArch64 binary128 multiply-add
 

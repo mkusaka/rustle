@@ -1,19 +1,37 @@
         sym::volatile_copy_memory | sym::volatile_copy_nonoverlapping_memory
         | sym::volatile_set_memory
+        | sym::volatile_load | sym::unaligned_volatile_load
+        | sym::volatile_store | sym::unaligned_volatile_store
             if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
                 && fx.tcx.sess.target.endian == rustc_abi::Endian::Little
-                && fx.pointer_type == types::I64 =>
+                && fx.pointer_type == types::I64
+                && (args.len() == 3 || (fx.layout_of(generic_args.type_at(0)).size.bytes() > 16
+                    && (args.len() == 2 || ret.try_to_ptr().is_some()))) =>
         {
             // Ordinary memcpy/memmove/memset may omit or duplicate accesses,
             // including a move with equal pointers. Keep every byte access
             // observable and avoid any dependency on libc or compiler-builtins.
-            intrinsic_args!(fx, args => (dst, src, count); intrinsic);
             let elem_size = fx.layout_of(generic_args.type_at(0)).size.bytes();
             if elem_size != 0 {
-                let dst = dst.load_scalar(fx);
-                let src = src.load_scalar(fx);
-                let count = count.load_scalar(fx);
-                let size = fx.bcx.ins().imul_imm_u(count, elem_size.cast_signed());
+                let (dst, src, size) = if args.len() == 3 {
+                    intrinsic_args!(fx, args => (dst, src, count); intrinsic);
+                    let dst = dst.load_scalar(fx);
+                    let src = src.load_scalar(fx);
+                    let count = count.load_scalar(fx);
+                    let size = fx.bcx.ins().imul_imm_u(count, elem_size.cast_signed());
+                    (dst, src, size)
+                } else {
+                    // Large aggregates use indirect operands. Avoid a second
+                    // stack allocation and handle overlap in the leaf below.
+                    let ptr = codegen_operand(fx, &args[0].node).load_scalar(fx);
+                    let size = fx.bcx.ins().iconst(fx.pointer_type, elem_size.cast_signed());
+                    if args.len() == 1 {
+                        (ret.to_ptr().get_addr(fx), ptr, size)
+                    } else {
+                        let (src, _) = codegen_operand(fx, &args[1].node).force_stack(fx);
+                        (ptr, src.get_addr(fx), size)
+                    }
+                };
                 let mut sig = Signature::new(fx.target_config.default_call_conv);
                 for arg in [dst, src, size] {
                     sig.params.push(AbiParam::new(fx.bcx.func.dfg.value_type(arg)));
@@ -31,7 +49,7 @@
                         0x54ff_ffc1, // b.ne fill
                     ]);
                 } else {
-                    if intrinsic == sym::volatile_copy_memory {
+                    if intrinsic != sym::volatile_copy_nonoverlapping_memory {
                         code.extend_from_slice(&[
                             0xb400_0222, // cbz x2, done
                             0xeb01_001f, // cmp x0, x1

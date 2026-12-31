@@ -7,7 +7,7 @@ import tempfile
 
 from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MEM_READ, UC_MEM_WRITE
 from unicorn.arm64_const import (UC_ARM64_REG_PC, UC_ARM64_REG_SP, UC_ARM64_REG_X0,
-                                UC_ARM64_REG_X1, UC_ARM64_REG_X2)
+                                UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X8)
 
 platform = runpy.run_path(str(Path(__file__).with_name("test-aarch64-volatile-platforms.py")))
 fpcr = platform["fpcr"]
@@ -15,6 +15,87 @@ DATA = 0x30000
 ELF = ("aarch64-unknown-linux-gnu", "aarch64-unknown-fuchsia", "aarch64v8r-unknown-none",
        "aarch64-unknown-none-softfloat", "aarch64v8r-unknown-none-softfloat")
 SIZES = {0: "Empty", 1: "u8", 3: "Triple", 4: "u32", 16: "u128"}
+
+
+PAYLOADS = {17: ("u8", 1), 24: ("u64", 8), 64: ("u128", 16), 257: ("u8", 1)}
+
+
+def aggregates():
+    lines = ["""
+#[rustc_intrinsic] unsafe fn volatile_load<T>(p:*const T)->T;
+#[rustc_intrinsic] unsafe fn volatile_store<T>(p:*mut T, value:T);
+#[rustc_intrinsic] unsafe fn unaligned_volatile_load<T>(p:*const T)->T;
+#[rustc_intrinsic] unsafe fn unaligned_volatile_store<T>(p:*mut T, value:T);
+"""]
+    for size, (elem, align) in PAYLOADS.items():
+        ty = f"Payload{size}"
+        lines.append(f"""
+#[repr(C)] pub struct {ty}([{elem}; {size // align}]);
+impl Copy for *const {ty} {{}}
+""")
+        for prefix in ("", "unaligned_"):
+            lines.append(f"""
+#[unsafe(no_mangle)] pub unsafe extern "C" fn read_{prefix}large{size}(p:*const {ty})->{ty} {{
+    unsafe {{ {prefix}volatile_load(p); {prefix}volatile_load(p) }}
+}}
+#[unsafe(no_mangle)] pub unsafe extern "C" fn send_{prefix}large{size}(p:*mut {ty}, x:{ty}) {{
+    unsafe {{ {prefix}volatile_store(p, x); }}
+}}
+#[unsafe(no_mangle)] pub unsafe extern "C" fn send_{prefix}alias{size}(d:*mut {ty}, s:*const {ty}) {{
+    unsafe {{ {prefix}volatile_store(d, {prefix}volatile_load(s)); }}
+}}
+""")
+    return lines
+
+
+def check_aggregates(cpu, addresses, accesses, initial):
+    # These non-homogeneous payloads are passed indirectly in AAPCS64.
+    # x1 points to the caller's value and x8 names return storage.
+    tests = 0
+    for size, (_, align) in PAYLOADS.items():
+        for prefix in ("", "unaligned_"):
+            for store in (False, True):
+                name = ("send_" if store else "read_") + prefix + "large" + str(size)
+                for skew in range(0, 16, 1 if prefix else align):
+                    pos = 32 + skew
+                    slot = 512
+                    memory = bytearray((i * 17 + (i >> 8)) % 256 for i in range(1024))
+                    cpu.context_restore(initial)
+                    cpu.mem_write(DATA, bytes(memory))
+                    cpu.reg_write(UC_ARM64_REG_X0, DATA + pos)
+                    cpu.reg_write(UC_ARM64_REG_X1 if store else UC_ARM64_REG_X8, DATA + slot)
+                    dst, src = (pos, slot) if store else (slot, pos)
+                    memory[dst:dst + size] = memory[src:src + size]
+                    accesses.clear()
+                    cpu.emu_start(addresses[name], fpcr["END"], count=8192)
+                    if cpu.reg_read(UC_ARM64_REG_PC) != fpcr["END"] or cpu.reg_read(UC_ARM64_REG_SP) != fpcr["SP"]:
+                        raise AssertionError((name, "invalid return"))
+                    if cpu.mem_read(DATA, 1024) != memory:
+                        raise AssertionError((name, skew, "incorrect value or guard bytes"))
+                    observed = [a for a in accesses if pos <= a[1] < pos + size]
+                    expected = [(UC_MEM_WRITE if store else UC_MEM_READ, pos + i, 1) for i in range(size)]
+                    if observed != expected * (1 if store else 2):
+                        raise AssertionError((name, skew, len(observed), observed[:5]))
+                    tests += 1
+            name = f"send_{prefix}alias{size}"
+            offset = 1 if prefix else align
+            for dst, src in ((32, 32), (32, 32 + offset), (32 + offset, 32)):
+                memory = bytearray((i * 17 + (i >> 8)) % 256 for i in range(1024))
+                cpu.context_restore(initial)
+                cpu.mem_write(DATA, bytes(memory))
+                cpu.reg_write(UC_ARM64_REG_X0, DATA + dst)
+                cpu.reg_write(UC_ARM64_REG_X1, DATA + src)
+                memory[dst:dst + size] = memory[src:src + size]
+                accesses.clear()
+                cpu.emu_start(addresses[name], fpcr["END"], count=8192)
+                if cpu.reg_read(UC_ARM64_REG_PC) != fpcr["END"] or cpu.reg_read(UC_ARM64_REG_SP) != fpcr["SP"]:
+                    raise AssertionError((name, "invalid return"))
+                expected = ([(UC_MEM_READ, src + i, 1) for i in range(size)]
+                            + [(UC_MEM_WRITE, dst + i, 1) for i in range(size)])
+                if cpu.mem_read(DATA, 1024) != memory or accesses != expected:
+                    raise AssertionError((name, dst, src, len(accesses), accesses[:5]))
+                tests += 1
+    return tests
 
 
 def fixture():
@@ -39,6 +120,7 @@ impl Copy for u8 {}
     }}
 }}
 """)
+    lines.extend(aggregates())
     return "\n".join(lines).encode()
 
 
@@ -81,6 +163,7 @@ def exercise(cpu, addresses):
                     if cpu.mem_read(DATA, 1024) != memory or accesses != expected:
                         raise AssertionError((name, dst, src, n, len(accesses), accesses[:5], expected[:5]))
                     tests += 1
+    tests += check_aggregates(cpu, addresses, accesses, initial)
     cpu.hook_del(hook)
     return tests
 
