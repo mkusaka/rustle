@@ -1,4 +1,4 @@
-"""Check packed and volatile floating-point transfers under ARM64 emulation."""
+"""Check packed and volatile scalar transfers under ARM64 emulation."""
 import argparse
 from pathlib import Path
 import runpy
@@ -14,6 +14,14 @@ DATA = 0x30000
 FIELDS = ((16, 1), (32, 3), (64, 7), (128, 15))
 
 
+def scalars():
+    for prefix in ("", "u", "i"):
+        if prefix:
+            yield prefix, 8, 0
+        for width, offset in FIELDS:
+            yield prefix, width, offset
+
+
 def fixture():
     lines = ["#![feature(f16, f128, intrinsics)]", fpcr["BASE"].decode(), """
 #[lang = "freeze"] pub unsafe trait Freeze {}
@@ -27,23 +35,29 @@ def fixture():
     for (w, _), name in zip(FIELDS, "hsdq"):
         lines.append(f"""
 impl Copy for f{w} {{}}
-impl Copy for *const f{w} {{}}
-impl Copy for *mut f{w} {{}}
 #[unsafe(no_mangle)] pub extern "C" fn read_{w}(p:&P)->f{w} {{ p.{name} }}
 #[unsafe(no_mangle)] pub extern "C" fn send_{w}(p:&mut P, x:f{w}) {{ p.{name} = x; }}
-#[unsafe(no_mangle)] pub unsafe extern "C" fn read_discard{w}(p:*const f{w}) {{
+""")
+    for prefix, w, _ in scalars():
+        ty = (prefix or "f") + str(w)
+        if w == 8:
+            lines.append(f"impl Copy for {ty} {{}}")
+        lines.append(f"""
+impl Copy for *const {ty} {{}}
+impl Copy for *mut {ty} {{}}
+#[unsafe(no_mangle)] pub unsafe extern "C" fn read_discard{prefix}{w}(p:*const {ty}) {{
     unsafe {{ volatile_load(p); }}
 }}
-#[unsafe(no_mangle)] pub unsafe extern "C" fn read_repeat{w}(p:*const f{w})->f{w} {{
+#[unsafe(no_mangle)] pub unsafe extern "C" fn read_repeat{prefix}{w}(p:*const {ty})->{ty} {{
     unsafe {{ volatile_load(p); volatile_load(p) }}
 }}
-#[unsafe(no_mangle)] pub unsafe extern "C" fn send_repeat{w}(p:*mut f{w}, x:f{w}) {{
+#[unsafe(no_mangle)] pub unsafe extern "C" fn send_repeat{prefix}{w}(p:*mut {ty}, x:{ty}) {{
     unsafe {{ volatile_store(p,x); volatile_store(p,x); }}
 }}
-#[unsafe(no_mangle)] pub unsafe extern "C" fn read_unaligned{w}(p:*const f{w})->f{w} {{
+#[unsafe(no_mangle)] pub unsafe extern "C" fn read_unaligned{prefix}{w}(p:*const {ty})->{ty} {{
     unsafe {{ unaligned_volatile_load(p) }}
 }}
-#[unsafe(no_mangle)] pub unsafe extern "C" fn send_unaligned{w}(p:*mut f{w}, x:f{w}) {{
+#[unsafe(no_mangle)] pub unsafe extern "C" fn send_unaligned{prefix}{w}(p:*mut {ty}, x:{ty}) {{
     unsafe {{ unaligned_volatile_store(p,x); }}
 }}
 """)
@@ -70,8 +84,8 @@ impl Copy for Pair {}
     return "\n".join(lines).encode()
 
 
-def check(cpu, addresses, width, offset, store, kind, strict):
-    name = ("send_" if store else "read_") + kind + str(width)
+def check(cpu, addresses, width, offset, store, kind, strict, prefix, apple=False):
+    name = ("send_" if store else "read_") + kind + prefix + str(width)
     accesses = []
     hook = cpu.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
                         lambda cpu, op, addr, size, value, ctx: accesses.append((op, addr, size)),
@@ -79,12 +93,12 @@ def check(cpu, addresses, width, offset, store, kind, strict):
     initial = cpu.context_save()
     size = width // 8
     count = 0
-    integer = kind in ("u", "i")
+    integer = bool(prefix)
     aligned = kind in ("repeat", "discard")
     times = 2 if kind == "repeat" else 1
     for skew in range(0, 16, size if aligned else 1):
         base = DATA + skew
-        address = base + offset if not kind or integer else base
+        address = base + offset if not kind else base
         original = bytes(range(128))
         value = (0xFFFF800012345678FEDCBA987C017F81 & ((1 << width) - 1)).to_bytes(size, "little")
         memory = bytearray(original)
@@ -96,8 +110,8 @@ def check(cpu, addresses, width, offset, store, kind, strict):
         if store and integer:
             # AAPCS64 starts the 128-bit argument in the even register pair.
             if width == 128:
-                cpu.reg_write(UC_ARM64_REG_X2, bits & ((1 << 64) - 1))
-                cpu.reg_write(UC_ARM64_REG_X3, bits >> 64)
+                cpu.reg_write(UC_ARM64_REG_X1 if apple else UC_ARM64_REG_X2, bits & ((1 << 64) - 1))
+                cpu.reg_write(UC_ARM64_REG_X2 if apple else UC_ARM64_REG_X3, bits >> 64)
             else:
                 cpu.reg_write(UC_ARM64_REG_X1, bits)
         else:
@@ -121,7 +135,7 @@ def check(cpu, addresses, width, offset, store, kind, strict):
             touched.extend(range(addr, addr + length))
         if sorted(touched) != sorted(list(range(address, address + size)) * times):
             raise AssertionError((name, skew, "wrong byte coverage", accesses))
-        if not strict and (not kind or integer) and skew == 0 and size <= 8 and len(accesses) != 1:
+        if not strict and not kind and skew == 0 and size <= 8 and len(accesses) != 1:
             raise AssertionError((name, "strict-align override ignored", accesses))
         # Unicorn can report a single Q transfer as two eight-byte hooks.
         if aligned and size <= 8 and len(accesses) != times:
@@ -182,10 +196,10 @@ def main(compiler, plugin, linker="aarch64-linux-gnu-ld"):
         for level in (0, 3):
             opts = ["-Ctarget-feature=" + flags] if flags else []
             cpu, addresses = fpcr["link"](compiler, plugin, linker, target, level, fixture(), "read_16", opts)
-            count = sum(check(cpu, addresses, w, offset, store, kind, strict)
-                        for w, offset in FIELDS for store in (False, True)
-                        for kind in ("", "unaligned", "repeat", "discard", "u", "i")
-                        if not (store and kind == "discard"))
+            count = sum(check(cpu, addresses, w, offset, store, kind, strict, prefix)
+                        for prefix, w, offset in scalars() for store in (False, True)
+                        for kind in ("", "unaligned", "repeat", "discard")
+                        if not (store and kind == "discard") and not (w == 8 and not kind))
             count += check_copy(cpu, addresses, "send_copy_pair", 1, strict)
             count += check_copy(cpu, addresses, "send_copy_wide", 17, strict)
             print(f"{target} {flags or 'defaults'} O{level}: {count} field accesses passed", flush=True)

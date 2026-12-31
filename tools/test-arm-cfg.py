@@ -38,8 +38,24 @@ def compare(compiler, plugin, arch, expected_count):
     print(f"{count} {arch} feature and ABI queries matched across {len(targets)} targets")
 
 
+def compare_aarch64_defaults(compiler, plugin):
+    platforms = subprocess.check_output([compiler, "--print=target-list"], text=True).splitlines()
+    targets = [t for t in platforms if t.startswith(("aarch64-apple-", "arm64e-apple-",
+                                                      "arm64_32-apple-", "aarch64v8r-"))]
+    targets.extend(["aarch64-unknown-hyperlight", "aarch64-unknown-linux-pauthtest"])
+    for target in targets:
+        def features(engine):
+            cfg, warning = query(compiler, engine, target, [])
+            return {x for x in cfg if x.startswith("target_feature=")}, warning
+        expected, actual = features("llvm"), features(plugin)
+        if expected != actual:
+            raise AssertionError((target, expected, actual))
+    print(f"AArch64 default CPU features matched across {len(targets)} platforms")
+
+
 if __name__ == "__main__":
     compiler, plugin = (str(Path(arg).resolve(strict=True)) for arg in sys.argv[1:])
     compare(compiler, plugin, "arm", 75)
     compare(compiler, plugin, "x86", 26)
     compare(compiler, plugin, "platform", 107)
+    compare_aarch64_defaults(compiler, plugin)

@@ -3,8 +3,8 @@ from pathlib import Path
 import sys
 
 
-def replace(source, old, new):
-    if source.count(old) != 1:
+def replace(source, old, new, *, count=1):
+    if source.count(old) != count:
         raise SystemExit("Unexpected Ohm compatibility anchor: " + old.splitlines()[0].strip())
     return source.replace(old, new)
 
@@ -112,11 +112,12 @@ def patch(root):
     autodiff = src / "intrinsics/autodiff.rs"
     ad = replace(autodiff.read_text(), "use crate::prelude::*;",
                  "use crate::prelude::*;\nuse rustc_middle::ty::consts::ConstExt;")
-    # The TSan hook also reads an ordering from a const generic.
     intrinsics = src / "intrinsics/mod.rs"
+    # The TSan and AArch64 outline helpers both decode ordering constants.
     atomics = replace(intrinsics.read_text(),
                       "use rustc_middle::ty::consts::AtomicOrdering::*;",
-                      "use rustc_middle::ty::consts::{AtomicOrdering::*, ConstExt};")
+                      "use rustc_middle::ty::consts::{AtomicOrdering::*, ConstExt};", count=2)
+    atomics = replace(atomics, "args: GenericArgs<'_>", "args: GenericArgsRef<'_>", count=2)
     for dest, source in ((intrinsics, atomics), (abi, arguments(regs)), (aot, output), (debug, dwarf),
                          (unwind, data), (base, spans), (lto, links), (autodiff, ad)):
         dest.write_text(source)

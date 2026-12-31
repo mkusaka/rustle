@@ -16,6 +16,8 @@ start = text.index("            target: match &sess.opts.target_triple {")
 end = text.index("            },\n", start) + len("            },\n")
 text = text[:start] + """            arm64: sess.target.arch == rustc_target::spec::Arch::AArch64,
             assembler_args: match sess.opts.target_triple.to_string().as_str() {
+                "riscv64gc-unknown-none-elf" | "riscv64gc-unknown-nuttx-elf" =>
+                    &["-march=rv64gc", "-mabi=lp64d"],
                 "riscv64im-unknown-none-elf" => &["-march=rv64im", "-mabi=lp64"],
                 "riscv64imac-unknown-none-elf" | "riscv64imac-unknown-nuttx-elf" =>
                     &["-march=rv64imac", "-mabi=lp64"],

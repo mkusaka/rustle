@@ -20,7 +20,7 @@ replace(anchor, anchor + """
     let target = tcx.sess.opts.target_triple.to_string();
     let rv64 = crate::rustle_linux_rv64(&target);
     let arm64 = crate::rustle_linux_arm64(&target);
-    let cross_binutils = arm64 || rv64 || crate::rustle_scalar_softfloat(tcx.sess);
+    let cross_binutils = arm64 || rv64 || crate::toolchain::rustle_bare_binutils(&target);
     let asm_output = tcx.sess.opts.output_types.contains_key(&OutputType::Assembly);""")
 replace(
     "        global_asm_config,",
@@ -252,8 +252,8 @@ if text.count(anchor) != 1:
     raise SystemExit("Unexpected linker selection in Cranelift toolchain")
 toolchain.write_text(text.replace(anchor, anchor + """
     // Bare-metal targets default to rust-lld. Deriving assembler and
-    // objcopy paths from that name produces nonexistent rust-l<tool>.
-    if sess.opts.cg.linker.is_none() && crate::rustle_scalar_softfloat(sess) {
+    // objcopy paths from that name produces nonexistent tool names.
+    if sess.opts.cg.linker.is_none() && rustle_bare_binutils(&sess.opts.target_triple.to_string()) {
         let prefix = match sess.target.arch {
             rustc_target::spec::Arch::AArch64 if !cfg!(target_arch = "aarch64") => "aarch64-linux-gnu-",
             rustc_target::spec::Arch::RiscV64 if !cfg!(target_arch = "riscv64") => "riscv64-linux-gnu-",
@@ -270,3 +270,14 @@ toolchain.write_text(text.replace(anchor, anchor + """
             return PathBuf::from(format!("riscv64-linux-gnu-{tool}"));
         }
     }"""))
+with toolchain.open("a") as out:
+    out.write("""
+pub(crate) fn rustle_bare_binutils(target: &str) -> bool {
+    matches!(target,
+        "aarch64-unknown-none" | "aarch64-unknown-none-softfloat" | "aarch64-unknown-nuttx"
+        | "aarch64v8r-unknown-none" | "aarch64v8r-unknown-none-softfloat"
+        | "riscv64gc-unknown-none-elf" | "riscv64gc-unknown-nuttx-elf"
+        | "riscv64im-unknown-none-elf" | "riscv64imac-unknown-none-elf"
+        | "riscv64imac-unknown-nuttx-elf")
+}
+""")

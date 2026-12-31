@@ -78,22 +78,40 @@ fn rustle_aarch64_features(sess: &EarlySession, defaults: &[Symbol]) -> UnordSet
     // rustc expands architectural revisions and applies ordered user toggles.
     let explicit = sess.opts.cg.target_cpu.as_deref().filter(|&name| name != "native");
     let selected = explicit.unwrap_or(sess.target.cpu.as_ref());
+    // Read-only target discovery also describes architecture revisions
+    // that Cranelift has no whole-CPU switch for. Use the target's baseline
+    // CPU, never an unvalidated -Ctarget-cpu or -Ctarget-feature request.
+    let platform = rustle_platform_probe(sess)
+        && explicit.is_none() && sess.opts.cg.target_feature.is_empty();
+    // S4 uses the same ARMv8.3-A defaults as A12. It is accepted by
+    // rustc for arm64_32 but omitted from the list of CPU names.
+    let alias = if platform && selected == "apple-s4" { "apple-a12" } else { selected };
     let preset = include_str!("aarch64-presets.txt").lines().find_map(|line| {
         let (names, flags) = line.split_once(": ")?;
-        names.split_ascii_whitespace().any(|cpu| cpu == selected).then_some(flags)
+        names.split_ascii_whitespace().any(|cpu| cpu == alias).then_some(flags)
     });
     if explicit.is_some() && (preset.is_none() || rustle_softfloat(sess)) {
         sess.dcx().fatal(format!("unsupported AArch64 target CPU {selected}"));
     }
     let cpu = preset.filter(|_| !rustle_softfloat(sess)).unwrap_or("");
+    let revision: &[&str] = match alias {
+        "apple-a7" => &["pmuv3"],
+        "apple-a12" => &["pmuv3", "v8.3a"],
+        "apple-m1" => &["pmuv3", "v8.4a", "dpb2", "flagm2", "lse2", "rcpc2", "sb", "ssbs"],
+        _ => &[],
+    };
     let features = rustc_codegen_ssa::target_features::internal_target_features::<0>(
         sess,
         |_| Default::default(),
         |name| {
             (explicit.is_none() && defaults.contains(&Symbol::intern(name)))
+                || (platform && revision.contains(&name))
                 || cpu.split_ascii_whitespace().any(|flag| flag == name)
                 || sess.target.features.split(',').any(|flag| match flag {
-                    "+v8r" => matches!(name, "crc" | "lse"),
+                    "+v8r" => matches!(name, "crc" | "lse")
+                        || (platform && matches!(name, "dit" | "dpb" | "flagm" | "paca" | "pacg"
+                            | "pan" | "ras" | "rcpc" | "rcpc2")),
+                    "+v8.3a" if name == "fcma" => true,
                     "+crypto" => matches!(name, "aes" | "sha2"),
                     _ => flag.strip_prefix('+') == Some(name),
                 })
@@ -110,12 +128,24 @@ fn rustle_aarch64_features(sess: &EarlySession, defaults: &[Symbol]) -> UnordSet
             sess.dcx().fatal(format!("Rustle AArch64 ABI forbids feature {name}"));
         }
     }
+    if platform && (!revision.is_empty()
+        || sess.target.features.split(',').any(|f| matches!(f, "+v8.1a" | "+v8.3a" | "+v8r")))
+    {
+        return features;
+    }
     // The backend provides dedicated lowering for these intrinsics in
     // llvm_aarch64.rs. Do not advertise whole CPU revisions or SVE.
     RUSTLE_AARCH64_INTRINSICS.iter().copied()
         .chain(RUSTLE_AARCH64_FLAGS.iter().map(|&(rust, _)| rust))
         .map(Symbol::intern)
         .filter(|sym| features.contains(sym))
+        // Dispatch through the standard AArch64 runtime only on an
+        // explicit request for one of the tested Linux ABIs.
+        .chain((matches!(sess.opts.target_triple.to_string().as_str(),
+                    "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl")
+            && sess.opts.cg.target_feature.split(',').any(|f| f == "+outline-atomics")
+            && features.contains(&Symbol::intern("outline-atomics")))
+            .then(|| Symbol::intern("outline-atomics")))
         // rustc requires these ABI features to be enabled together.
         .chain(features.contains(&sym::neon).then(|| Symbol::intern("fp-armv8")))
         .collect()

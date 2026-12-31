@@ -957,6 +957,24 @@ rejects atomic memory instructions when A is absent. These checks use a
 freestanding entry point and the Linux exit syscall. They do not exercise
 the NuttX runtime.
 
+### Standalone assembly for ARM64 and RV64
+
+The [bare-metal assembly probe](../tools/probe-bare-asm.py) combines
+inline and global assembly in one `--emit=obj` output. It links that
+object with GNU ld, checks RV64 ELF ABI flags and executes the result
+under QEMU. The ten little-endian target triples cover AArch64 and
+AArch64v8-R with both floating-point ABIs, AArch64 NuttX, and RV64GC,
+RV64IMAC and RV64IM where available for bare metal and NuttX. No board
+startup code or NuttX runtime is involved.
+
+```sh
+python3 tools/probe-bare-asm.py "$root/bin/rustc" "$plugin"
+```
+
+With the default linker, cross builds select the target's GNU binutils
+prefix. Explicit cross GCC paths still determine the assembler path.
+Missing assemblers produce a diagnostic naming the unavailable tool.
+
 ### Soft-float scalar operations on AArch64 and RV64
 
 On `aarch64-unknown-none-softfloat`, `aarch64v8r-unknown-none-softfloat`
@@ -1064,6 +1082,34 @@ codegen units and global assembly.
 helpers on normal exits and direct and indirect C tail transfers.
 It executes the guarded functions with glibc under PIE and static
 linking at optimization levels 0 and 3.
+
+### RV64 GNU and musl volatile transfers
+
+[The RV64 volatile probe](../tools/test-riscv64-volatile.py) links the
+generated objects with GNU ld and observes memory accesses in Unicorn.
+At optimization levels 0 and 3 it checks 18 aligned or unaligned value
+transfers and 45 bulk operations per target. Each scalar case discards
+the first read and repeats the store. The trace must retain all four
+accesses, including the expected widths and addresses. The bulk cases
+include overlapping moves in both directions, identical addresses,
+disjoint copies, fills and zero lengths with four-byte elements.
+
+The private RV64I routines use byte accesses for explicitly unaligned
+operations and bulk transfers. Aligned scalar transfers through 16 bytes
+use instructions up to the smaller of the field alignment and eight
+bytes. The routines leave the stack pointer and return address alone.
+This checks instruction behavior in ordinary memory. It makes no
+guarantee of atomicity or device-specific ordering.
+
+### AArch64 outlined atomic operations
+
+[The outline probe](../tools/test-aarch64-outline.py) checks GNU and
+musl Linux with `-Ctarget-feature=+outline-atomics`. It inspects the
+100 expected helper symbols, then exercises the linked program under
+QEMU on a Cortex-A53 and a CPU with LSE. With `-outline-atomics` or
+with LSE enabled, the probe requires zero calls to those helpers.
+Separate object checks keep 16-byte compare-exchange inline for
+Fuchsia and UEFI.
 
 ### RV64 GNU/Linux 128-bit atomic intrinsics
 
@@ -1362,6 +1408,36 @@ with `--control-only` and omit the plugin argument. This produced 140 passes
 and four ignored cases across 28 modules. The Ohm host build uses
 `--expect` with the digest of the sorted control results so that it can
 verify the same cases without invoking LLVM on the candidate host.
+
+### Packed and volatile scalar accesses on AArch64
+
+On little-endian AArch64, a potentially unaligned scalar load or store
+through the backend's pointer helper checks its runtime address when
+strict alignment is enabled. The aligned path keeps the native transfer.
+The misaligned path moves bytes through an aligned stack slot. Explicit
+`-Ctarget-feature=+strict-align` and `-Ctarget-feature=-strict-align`
+override the target default in command-line order.
+
+On hard-float LP64 targets, private leaf functions keep volatile
+floating-point and integer reads and writes observable, including
+discarded reads and repeated operations. An explicitly unaligned
+volatile operation uses byte transfers in strict mode. The
+[access probe](../tools/test-aarch64-strict-scalars.py) checks memory
+accesses with Unicorn hooks on freestanding ELF files linked by GNU ld.
+Pass the compiler and plugin paths.
+
+The probe sweeps 16 byte offsets for signed and unsigned integers and
+floating-point fields from 16 to 128 bits. It also copies a packed
+128-bit integer and two adjacent 64-bit fields between independently
+offset records. At O0 and O3 it checks six strict targets (Armv8-R
+bare metal, Hermit, Hyperlight, NuttX, QTEE and TeeOS), Linux GNU and
+Fuchsia, plus both orders of the alignment overrides. It checks data
+bits, byte coverage, guard bytes and access widths. Volatile cases
+also cover signed and unsigned bytes. The
+[Mach-O and COFF probe](../tools/test-aarch64-volatile-platforms.py)
+resolves local branches in macOS and Windows objects and executes
+the same volatile cases without a platform linker. Neither probe
+tests atomics, volatile aggregate copies or memory-mapped devices.
 
 ### AArch64 binary128 multiply-add
 

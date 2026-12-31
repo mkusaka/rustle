@@ -289,3 +289,15 @@ fn rustle_atomic_memory(
     fx.bcx.seal_block(done);
     fx.bcx.switch_to_block(done);
 }
+
+fn rustle_rv64_volatile_call(fx: &mut FunctionCx<'_, '_, '_>, code: &[u32], args: &[Value]) {
+    let mut sig = Signature::new(fx.target_config.default_call_conv);
+    for _ in args {
+        sig.params.push(AbiParam::new(types::I64));
+    }
+    let bytes: Vec<_> = code.iter().copied().flat_map(u32::to_le_bytes).collect();
+    let id = fx.module.declare_anonymous_function(&sig).unwrap();
+    fx.module.define_function_bytes(id, 4, &bytes, &[]).unwrap();
+    let callee = fx.module.declare_func_in_func(id, fx.bcx.func);
+    fx.bcx.ins().call(callee, args);
+}

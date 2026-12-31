@@ -1,3 +1,54 @@
+fn rustle_outline_atomics(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    rustle_arm64_atomic(fx)
+        && fx.tcx.sess.internal_target_features.contains(&Symbol::intern("outline-atomics"))
+        && !fx.tcx.asm_target_features(fx.instance.def_id()).contains(&Symbol::intern("lse"))
+}
+
+// Compiler-builtins uses four suffixes for the AArch64 runtime helpers.
+// CAS has one instruction for both outcomes, so combine the requirements
+// of the success and failure paths. Sequential consistency uses acq_rel.
+fn rustle_outline_order(intrinsic: Symbol, args: GenericArgs<'_>) -> &'static str {
+    use rustc_middle::ty::consts::AtomicOrdering::*;
+    let order = |i| match args.const_at(i).to_value().to_branch()[0].to_leaf().to_atomic_ordering() {
+        Relaxed => 0,
+        Acquire => 1,
+        Release => 2,
+        AcqRel | SeqCst => 3,
+    };
+    let bits = match intrinsic {
+        sym::atomic_cxchg | sym::atomic_cxchgweak => order(1) | order(2),
+        sym::atomic_xchg => order(1),
+        _ => order(2),
+    };
+    ["relax", "acq", "rel", "acq_rel"][bits]
+}
+
+fn rustle_outline_call(
+    fx: &mut FunctionCx<'_, '_, '_>,
+    intrinsic: Symbol,
+    args: GenericArgs<'_>,
+    ptr: Value,
+    expected: Option<Value>,
+    value: Value,
+) -> Value {
+    let (op, value) = match intrinsic {
+        sym::atomic_cxchg | sym::atomic_cxchgweak => ("cas", value),
+        sym::atomic_xchg => ("swp", value),
+        sym::atomic_xadd => ("ldadd", value),
+        sym::atomic_xsub => ("ldadd", fx.bcx.ins().ineg(value)),
+        sym::atomic_and => ("ldclr", fx.bcx.ins().bnot(value)),
+        sym::atomic_or => ("ldset", value),
+        sym::atomic_xor => ("ldeor", value),
+        _ => unreachable!(),
+    };
+    let ty = fx.bcx.func.dfg.value_type(value);
+    let order = rustle_outline_order(intrinsic, args);
+    let name = format!("__aarch64_{op}{}_{order}", ty.bytes());
+    let values = if let Some(old) = expected { vec![old, value, ptr] } else { vec![value, ptr] };
+    let params = values.iter().map(|&v| AbiParam::new(fx.bcx.func.dfg.value_type(v))).collect();
+    fx.lib_call(&name, params, vec![AbiParam::new(ty)], &values)[0]
+}
+
 fn rustle_arm64_atomic(fx: &FunctionCx<'_, '_, '_>) -> bool {
     let target = &fx.tcx.sess.target;
     target.arch == rustc_target::spec::Arch::AArch64

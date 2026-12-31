@@ -80,12 +80,15 @@ impl UnwindContext {
         let Some(cie) = self.cie_id else { return };
         let size = u32::try_from(code.len()).unwrap();
         let mut fde = FrameDescriptionEntry::new(address_for_func(id), size);
-        if rv64 {
+        // Only the variadic adapter allocates an 80-byte frame and
+        // saves ra. RV64 volatile leaves never change sp or ra.
+        let adapter = code.starts_with(&[0x13, 0x01, 0x01, 0xfb, 0x23, 0x34, 0x11, 0x00]);
+        if rv64 && adapter {
             fde.add_instruction(4, Cfi::CfaOffset(80));
             fde.add_instruction(8, Cfi::Offset(Register(1), -72));
             fde.add_instruction(size - 8, Cfi::Restore(Register(1)));
             fde.add_instruction(size - 4, Cfi::CfaOffset(0));
-        } else if code.ends_with(&[0xc9, 0xc3]) {
+        } else if !rv64 && code.ends_with(&[0xc9, 0xc3]) {
             let start = if code.starts_with(&[0x4c, 0x8b, 0x9c, 0x24]) { 8 } else { 3 };
             assert!(code[start..].starts_with(&[0x55, 0x48, 0x89, 0xe5]));
             let push_end = start as u32 + 1;

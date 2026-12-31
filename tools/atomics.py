@@ -10,7 +10,9 @@ if text.count(start) != 2 or text.count(cas) != 1:
     raise SystemExit("Unexpected Cranelift atomics lowering")
 text = text.replace(start, """                ty::Uint(UintTy::U128) | ty::Int(IntTy::I128)
                     if !rustle_has_cx16(fx) => {""")
-text = text.replace(cas, """            let old = if fx.bcx.func.dfg.value_type(test_old) == types::I128
+text = text.replace(cas, """            let old = if rustle_outline_atomics(fx) {
+                rustle_outline_call(fx, intrinsic, generic_args, ptr, Some(test_old), new)
+            } else if fx.bcx.func.dfg.value_type(test_old) == types::I128
                 && (rustle_s390_atomic(fx) || rustle_arm64_atomic(fx)
                     || rustle_rv64_libatomic(fx) || (!rustle_has_cx16(fx) && rustle_x64(fx)))
             {
@@ -50,4 +52,14 @@ text = text.replace(rmw, """        sym::atomic_xchg | sym::atomic_xadd | sym::a
             );
         }
 """ + rmw)
+for op, operand in (("Xchg", "new"), ("Add", "amount"), ("Sub", "amount"),
+                    ("And", "src"), ("Or", "src"), ("Xor", "src")):
+    plain = f"fx.bcx.ins().atomic_rmw(ty, MemFlagsData::trusted(), AtomicRmwOp::{op}, ptr, {operand})"
+    if text.count(plain) != 1:
+        raise SystemExit(f"Unexpected Cranelift atomic {op} lowering")
+    text = text.replace(plain, f"""if rustle_outline_atomics(fx) {{
+                    rustle_outline_call(fx, intrinsic, generic_args, ptr, None, {operand})
+                }} else {{
+                    {plain}
+                }}""")
 source.write_text(text + "\n" + Path(__file__).with_suffix(".rs").read_text())

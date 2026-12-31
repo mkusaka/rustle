@@ -57,7 +57,7 @@ def coff(data):
     yield from ranges(text)
 
 
-def macho(data):
+def macho_parts(data):
     magic, cpu, _, kind, count = unpack_from("<5I", data)
     if (magic, cpu, kind) != (0xfeedfacf, 0x0100000c, 1):
         raise AssertionError("unsupported ARM64 Mach-O format")
@@ -76,20 +76,31 @@ def macho(data):
                 address, length, offset, _, reloc, num = unpack_from("<QQIIII", data, at + 32)
                 if address:
                     raise AssertionError("expected __text at the start of the object")
-                sites = [unpack_from("<I", data, reloc + 8*i)[0] for i in range(num)]
-                sections[index] = data[offset:offset+length], sites, []
+                sites = [unpack_from("<II", data, reloc + 8*i) for i in range(num)]
+                sections[index] = data[offset:offset+length], sites
         elif cmd == 2:  # LC_SYMTAB
             table, entries, strings = unpack_from("<III", data, pos + 8)
         pos += size
     if table is None:
         raise AssertionError("missing Mach-O symbol table")
+    symbols = {}
     for i in range(entries):
         name, flags, index, _, value = unpack_from("<IBBHQ", data, table + 16*i)
-        if index in sections and flags & 0x0f == 0x0f:  # N_SECT | N_EXT
+        if index in sections and flags & 0x0e == 0x0e:  # N_SECT
             start = strings + name
             symbol = data[start:data.index(b"\0", start)].decode().removeprefix("_")
-            sections[index][2].append((value, symbol))
-    yield from ranges(sections)
+            symbols[i] = symbol, index, value, flags
+    return sections, symbols
+
+
+def macho(data):
+    sections, symbols = macho_parts(data)
+    text = {i: (body, [site for site, _ in sites], [])
+            for i, (body, sites) in sections.items()}
+    for symbol, index, value, flags in symbols.values():
+        if flags & 1:  # N_EXT
+            text[index][2].append((value, symbol))
+    yield from ranges(text)
 
 
 def ranges(sections):
