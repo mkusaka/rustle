@@ -13,6 +13,7 @@ with tempfile.TemporaryDirectory() as tmp:
     obj = Path(tmp) / "intrinsics.o"
     for source, opt, force in (
         ("test-integer-intrinsics.rs", "0", "no"),
+        ("test-integer-intrinsics.rs", "0", "yes"),
         ("test-integer-intrinsics.rs", "3", "no"),
         ("test-integer-intrinsics.rs", "3", "yes"),
         ("test-select-unpredictable.rs", "0", "no"),
@@ -26,6 +27,16 @@ with tempfile.TemporaryDirectory() as tmp:
              f"-Zforce-intrinsic-fallback={force}", f"-Copt-level={opt}", "-Ccodegen-units=1",
              f"--emit=obj={obj},link={binary}", tools / source], cwd=tmp, env=env, check=True)
         subprocess.run([binary], cwd=tmp, env=env, check=True, timeout=30)
+        if source == "test-integer-intrinsics.rs" and opt == "0":
+            # The same fallback body can be emitted elsewhere in the object.
+            # Check the relocation at each actual call site before MIR inlining.
+            dump = subprocess.check_output(["objdump", "-dr", obj], text=True)
+            for name, intrinsic in (("signed_mac", "carrying_mul_add"), ("unsigned_mac", "carrying_mul_add"),
+                                    ("signed_min", "integer_min"), ("unsigned_max", "integer_max"),
+                                    ("merge_u128", "disjoint_bitor")):
+                code = dump.partition(f"<{name}>:")[2].partition("\n\n")[0]
+                if not code or (intrinsic in code) != (force == "yes"):
+                    raise SystemExit(f"{name}: unexpected fallback selection with force={force}")
         if source == "test-select-unpredictable.rs" and opt == "3" and force == "no":
             dump = subprocess.check_output(["objdump", "-d", "-Mintel", obj], text=True)
             word = dump.partition("<choose_word>:")[2].partition("\n\n")[0]

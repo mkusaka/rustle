@@ -261,7 +261,7 @@ cases += """        "llvm.aarch64.rndr" | "llvm.aarch64.rndrrs" => {
 arm.write_text(text.replace(anchor, cases + anchor) + """
 // Execute the hardware operation even if the result is discarded. The
 // AArch64 calling convention supplies the inputs and results in x0/x1.
-fn rustle_arm_system_leaf(
+pub(super) fn rustle_arm_system_leaf(
     fx: &mut FunctionCx<'_, '_, '_>,
     words: &[u32],
     args: &[Value],

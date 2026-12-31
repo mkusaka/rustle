@@ -149,6 +149,49 @@ after the register boundary. Each target runs 336 LLVM controls and
 672 mixed calls at O0 and again at O3. Windows callers still reject
 unnamed padded byte triples.
 
+### Binary128 arithmetic on x86-64 MinGW
+
+[The PE64 probe](../tools/test-mingw-f128.py) rebuilds `core` and
+`compiler_builtins` with Rustle's unoptimized development profile for
+`x86_64-pc-windows-gnu`. It traces seven binary128 helpers in Unicorn.
+The 23 cases include narrowing at a tie, a subnormal, signed zero,
+cancellation after multiplication and a fused result whose intermediate
+product would overflow. The binary128 arguments are indirect and the
+caller supplies the return buffer.
+
+Eight additional checked products exercise `__rust_u128_mulo`.
+Windows returns the low 128 bits in XMM0. The probe checks the overflow
+flag separately and verifies that the adjacent bytes remain unchanged.
+
+Pass the compiler and plugin paths and, if needed, `--ucrt` with the
+path to MinGW's `libucrt.a`. The linker uses the import library for
+unrelated binary32 and binary64 math references retained in the same
+COFF members. The emulator loads no Windows DLLs. This covers the
+binary128 helpers and their callers independently of OS startup.
+
+
+### Windows ARM64 integer helpers and assembly
+
+For Windows ARM64, compiler-generated calls to 128-bit integer helpers
+use x0 and x1 for the first input, x2 and x3 for the second input and
+x0 and x1 for the result. The
+[integer probe](../tools/test-aarch64-windows-i128.py) uses the same
+`--target` and `--builtins` arguments as the Windows outlined atomic
+probe. It runs signed and unsigned division, remainder and checked
+multiplication against that target's own runtime in Unicorn. It also
+checks rounding for binary128 casts and saturating conversions back
+to integers, including NaNs, infinities and signed zero. At O0 and O3
+it checks 124 results and traces all ten Cranelift helper entries.
+
+On Linux hosts, Windows ARM64 MSVC and GNU-LLVM cross builds with the
+default linker and aborting panics can assemble self-contained text with
+GNU AArch64 tools. The backend imports the text and symbol definitions
+into the main COFF object. It rejects unresolved relocations, data and
+unsupported symbol bindings. Windows unwind metadata for handwritten
+assembly and native OS startup remain outside this check. The
+[assembly probe](../tools/test-aarch64-windows-asm.py) tests standalone
+objects and archives, local and global symbols, the x18 platform
+register, the x19 callee-saved register and the stack pointer.
 ### Binary128 math on AArch64 and RV64 musl
 
 On AArch64 and RV64 Linux musl, C `long double` has the binary128 ABI.
@@ -372,7 +415,20 @@ It runs at O0 and O3, disabling linker relaxation in the optimized run.
 [The bfloat16 probe](../tools/test-aarch64-be-bfloat.py) checks all 65,536
 encodings, the widening operation used by core, indirect calls and a ninth
 argument on the stack. It runs at O0 and O3. This is scalar coverage.
-Homogeneous floating-point aggregates remain unsupported on BE8.
+
+For the BE8 GNU, musl and NetBSD targets, the fixed C ABI also accepts
+unpacked `#[repr(C)]` records of one to four `f32` or one to four `f64`
+fields. A record that cannot fit in the remaining SIMD registers goes
+entirely on the stack. A final unpaired single occupies the first four
+bytes of its word, unlike a standalone scalar spill.
+
+Run `python3 tools/test-aarch64-be-hfa.py RUSTC PLUGIN` for Rustle alone.
+Add `--compare` for the stock control and calls in both directions.
+The probe tests 80 signatures at O0 and O3 per target, checking field
+order, the trailing scalar, signaling NaN bits, signed zero and subnormal
+values. The three-target comparison passed 1,920 calls including the
+480 stock controls. This does not cover variadic records or the strict
+BE8 Hermit and bare-metal soft-float ABIs.
 
 The Linux GNU and musl targets use outlined atomics by default for
 1-, 2-, 4- and 8-byte operations. Use `-Ctarget-feature=-outline-atomics`
@@ -447,6 +503,25 @@ not imply matching `cfg(target_feature)`. In particular, AArch64 only
 exposes a subset of the features supported by the stock compiler. The
 Windows GNU backend still withholds reliable f128 support.
 
+### Resuming after a breakpoint on GNU/Linux
+
+The [breakpoint probe](../tools/probe-cross-breakpoint.py) installs a
+SIGTRAP handler in the test executable. It checks that
+`core::arch::breakpoint` and `core::process::resumable_breakpoint` trap
+and then return the original 64-bit argument. With
+`-Zforce-intrinsic-fallback=yes`, only the first function traps. The
+second uses the empty Rust body. The observer advances the saved PC
+on AArch64 and RV64. On x86-64 the CPU already reports the next PC.
+
+```sh
+python3 tools/probe-cross-breakpoint.py "$root/bin/rustc" "$plugin" \
+    x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu riscv64gc-unknown-linux-gnu
+```
+
+This test uses only the supplied backend. The pinned stock compiler
+reports an internal error in its nullary intrinsic check when compiling
+this fixture at level 0 on x86-64.
+
 ### Linux panic unwinding on AArch64 and RV64
 
 Run `tools/test-cross-unwind.sh "$plugin" aarch64` or substitute `riscv64`.
@@ -455,7 +530,12 @@ QEMU user emulator. Both LLVM and the patched Cranelift backend compile
 the same fixture at optimization levels 0 and 3 against the distributed
 target standard library. The test checks a panic payload and 13 drops
 through recursive calls, then a second payload and four more drops when
-joining a panicking thread. This exercises Rust cleanup on Linux only.
+joining a panicking thread. The same fixture checks cancellation and panic
+in a nested future behind a trait object, then verifies that unwinding
+out of a scoped thread restores the partially filtered `Vec` after a
+panic in `retain_mut`. Pass `musl` as the third argument to run these and
+the variadic tests below against a static musl executable. Install the
+matching musl target library for this mode.
 
 The same command also checks `extern "C-unwind"` variadic calls across
 crates. Each backend takes both the caller and callee roles at levels
@@ -1275,6 +1355,27 @@ optimizations to exercise the intrinsic directly, checks unsigned
 ordering and runs comparisons up to the edge of an unmapped page.
 Pass `--ordinary` to exercise power-of-two loads outside compiler-builtins.
 
+### Wide integer arithmetic
+
+The [cross-target probe](../tools/probe-cross-integer-fallback.py)
+runs the same integer suite on AArch64 or RV64 GNU/Linux. It uses
+pyelftools to inspect references inside the unoptimized wrappers so
+that unrelated copies of the fallback functions do not affect the result.
+
+```sh
+python3 tools/probe-cross-integer-fallback.py "$root/bin/rustc" "$plugin" aarch64
+python3 tools/probe-cross-integer-fallback.py "$root/bin/rustc" "$plugin" riscv64
+```
+
+For `u128` and `i128`, Rustle lowers minimum and maximum to a comparison
+and a select. It computes `carrying_mul_add` with four 64-bit limb
+products and preserves the full 256-bit result. The
+[integer probe](../tools/test-integer-intrinsics.rs) compares 6,561 inputs
+per signedness against a separate calculation with 32-bit limbs.
+The [fallback test](../tools/test-intrinsic-fallback.py) checks the
+unoptimized x86-64 call sites with and without
+`-Zforce-intrinsic-fallback` and runs the optimized programs in both modes.
+
 ### RV64 GNU and musl volatile transfers
 
 [The RV64 volatile probe](../tools/test-riscv64-volatile.py) links the
@@ -1492,8 +1593,11 @@ that the ninth and tenth `f16`, `f32` and `f64` arguments use integer
 slots after the eight floating-point argument registers fill. This
 covers the Rust ABI and `rust-preserve-none`, which uses the default
 calling convention on RV64 in both backends. C ABI
-cases include `f16` overflow with an indirect result, a 16-byte-aligned
-`f128` after nine integer arguments, and a variadic callee with named
+cases cover all three widths with an indirect result. Separate
+`f32` and `f64` functions return the eighth or ninth argument unchanged.
+This checks the transition from fa7 to a0 with signed zeros, a subnormal,
+infinity, and quiet and signaling NaNs. Other cases include a
+16-byte-aligned `f128` after nine integer arguments and a variadic callee with named
 `f16` and `f128` parameters followed by two unnamed integer arguments.
 
 The [RV64 bfloat16 probe](../tools/test-riscv64-bfloat.py) sends all
@@ -1555,6 +1659,17 @@ run in both directions at levels 0 and 3 against GCC.
 The Cargo probe builds core and alloc for GNU Linux, links a static
 library with GNU ld and runs 28 sorting cases and four `VaList` cases
 under Unicorn.
+
+### Freestanding mcount hooks
+
+On the ten AArch64 and RV64 bare-metal and NuttX targets,
+`-Zinstrument-mcount=yes` calls the profiling hook named by the target
+specification. The program must provide that hook. It receives the
+caller address in x0 on AArch64 or a0 on RV64. The
+[profiling probe](../tools/probe-bare-mcount.py) checks exact caller
+addresses, integer and floating-point arguments across a collector
+that overwrites argument registers, and `#[instrument_fn = "off"]`.
+Pass `--controls` to repeat the execution checks with stock rustc.
 
 ### s390x and x86-64 ABI checks
 
@@ -1918,6 +2033,70 @@ and checks saturation near each integer limit on GNU/Linux and musl.
 It also clears the first-fault register, calls `svsetffr()` and counts
 the set bits to verify that the register spans the full vector length.
 
+### AArch64 local SVE predicates
+
+A predicate held in a private stack slot uses up to 32 bytes. Native
+predicate loads and stores use the current vector length. The
+[local probe](../tools/test-aarch64-sve-predicates.py) checks construction,
+signed and unsigned WHILE comparisons, active-lane counts, copies and the
+first-fault register. It runs at O0 and O3 on GNU/Linux and musl under
+QEMU at six vector lengths from 16 to 256 bytes.
+
+The [stdarch probe](../tools/test-aarch64-sve-api.py) checks calls to
+`svptrue`, `svwhilelt` and `svcntp` for 8-, 16-, 32- and 64-bit elements.
+It uses O3 so that MIR inlines the public wrappers. Direct scalable
+argument and return registers still need separate ABI support.
+The [signature probe](../tools/test-aarch64-sve-abi.py) checks that
+unsupported signatures give a diagnostic instead of a compiler panic.
+
+The [logic probe](../tools/test-aarch64-sve-logic.py) checks masked
+boolean operations, tests for the first, last or any active bit, predicate
+iteration and interleaving. It compares active counts at several prefix
+lengths against scalar computations.
+
+The [predicate arithmetic probe](../tools/test-aarch64-sve-inc.py)
+checks boolean duplication, selection, break propagation and saturating
+increments and decrements by the active count. It covers signed and
+unsigned 32- and 64-bit scalar results near their limits.
+
+### AArch64 local SVE integer arrays
+
+Single scalable data vectors can use a private 256-byte stack slot.
+Predicated loads zero inactive lanes and stores leave inactive memory
+untouched. The [array probe](../tools/test-aarch64-sve-array.py) checks
+the public stdarch load, store, broadcast, selection, arithmetic,
+bitwise and min/max operations against scalar loops for integer elements
+of 8, 16, 32 and 64 bits. It runs at O3 with inlined wrappers.
+
+The [in-place probe](../tools/test-aarch64-sve-inplace.py) updates slices
+with partial final vectors at O0 and O3. Both tests run at six vector
+lengths on GNU/Linux and musl. They do not exercise scalable tuples or
+direct scalable-vector arguments and returns.
+
+The [reduction probe](../tools/test-aarch64-sve-reduce.py) checks
+signed and unsigned comparisons followed by sums, min/max, bitwise
+reductions and active-lane counts. It includes all-inactive masks and
+64-bit wrapping sums.
+
+The [floating-point probe](../tools/test-aarch64-sve-float.py) compares
+masked f32 and f64 arithmetic, absolute value, negation, square roots,
+ordered and unordered comparisons, selection and both min/max variants.
+It checks result bits for finite values, infinities and signed zero.
+For NaNs it checks classification. Both the reduction and floating-point
+probes call inlined stdarch wrappers at O3 with the same six vector
+lengths as the integer tests.
+
+The [integer probe](../tools/test-aarch64-sve-integer.py) checks index
+generation, saturating add and subtract, high-half multiplication,
+absolute differences, absolute values, negation, bit counts, inversion
+and bit reversal against scalar Rust at the four integer widths.
+
+The [permutation probe](../tools/test-aarch64-sve-permute.py) checks
+interleaving, deinterleaving, transposition, indexed lookup, splicing and
+constant extraction on integer arrays. It also tests compaction of 32-
+and 64-bit values selected by a comparison. Both tests use the public
+stdarch API at O3.
+
 ### AArch64 absolute min/max and power-of-two scaling
 
 The [NEON probe](../tools/test-aarch64-neon-ext.sh) compares `FAMIN`,
@@ -2272,3 +2451,23 @@ read-only platform queries and do not enable instruction emission.
 The tables are generated by `tools/generate-arm-cfg.py`. This comparison
 excludes backend-specific floating-point reliability flags and custom CPU
 presets. The Cranelift backend cannot emit 32-bit ARM or x86 instructions.
+
+To compare both Cargo wrappers with the same pinned stock compiler,
+run the following from the repository root. Set `wrapper` to the native
+`cargo-rustle` executable. Omit `--reference` for a discovery-only run
+that needs no stock codegen backend.
+
+```bash
+python3 tools/test-cargo-platforms.py "$root/bin/rustc" "$plugin" "$wrapper" \
+    --also-wrapper bin/rustle-cli.py --reference "$stock/bin/rustc"
+```
+
+The comparison covers the printed file names, sysroot, split-debug
+settings, crate name and full cfg output, including floating-point
+reliability flags. It compares bytes without sorting the lines.
+For the pinned nightly both wrappers match all 336 effective platform
+configurations and 335 defaults. Rustle selects a static CRT on
+`riscv64gc-unknown-linux-musl`. The probe compares this target separately
+with stock defaults and with `-Ctarget-feature=+crt-static -Clink-self-contained=yes`.
+These counts describe discovery. Compiling and linking a program
+requires separate target support.

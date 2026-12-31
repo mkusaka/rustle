@@ -62,14 +62,21 @@ fn main() {
 """
 
 
-def main(compiler, plugin, arch):
+def main(compiler, plugin, arch, libc="gnu"):
     triple = {"riscv64": "riscv64gc-unknown-linux-gnu", "aarch64": "aarch64-unknown-linux-gnu"}[arch]
+    if libc not in ("gnu", "musl"):
+        raise SystemExit("expected gnu or musl")
     native = f"host: {triple}" in subprocess.check_output([compiler, "-vV"], text=True, timeout=60)
+    if libc == "musl":
+        triple = triple.removesuffix("gnu") + "musl"
     prefix = os.getenv(f"QEMU_{arch.upper()}_LD_PREFIX", os.getenv("QEMU_LD_PREFIX", f"/usr/{arch}-linux-gnu"))
     runner = [] if native else [f"qemu-{arch}", "-L", prefix]
     gcc = "gcc" if native else f"{arch}-linux-gnu-gcc"
     flags = [compiler, "--target", triple, "--edition=2024", f"-Clinker={gcc}",
              "-Clink-arg=-fuse-ld=bfd", "-Ccodegen-units=1", "-Cpanic=unwind"]
+    if libc == "musl":
+        flags.extend(["-Clink-self-contained=yes", "-Ctarget-feature=+crt-static"])
+        runner = [] if native else [f"qemu-{arch}"]
     backends = {"stock": "llvm", "rustle": plugin}
     with tempfile.TemporaryDirectory() as tmp:
         opts = dict(cwd=tmp, timeout=240, env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
@@ -83,9 +90,11 @@ def main(compiler, plugin, arch):
                 for caller, backend in backends.items():
                     subprocess.run([*flags, f"-Zcodegen-backend={backend}", f"-Copt-level={level}",
                                     "--extern", f"unwind_abi={rlib}", "main.rs", "-o", "probe"], check=True, **opts)
+                    if libc == "musl" and b"INTERP" in subprocess.check_output(["readelf", "-lW", "probe"], **opts):
+                        raise AssertionError("expected a statically linked musl program")
                     subprocess.run([*runner, "./probe"], check=True, **opts)
-                    print(f"{arch} variadic unwind O{level}: {caller} caller, {label} library passed", flush=True)
+                    print(f"{arch} {libc} variadic unwind O{level}: {caller} caller, {label} library passed", flush=True)
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True), sys.argv[3])
+    main(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True), *sys.argv[3:])

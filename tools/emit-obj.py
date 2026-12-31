@@ -36,7 +36,7 @@ replace(
             PathBuf::from("objdump")
         },
         cross_linker: cross_binutils.then(|| crate::toolchain::get_toolchain_binary(tcx.sess, "ld.bfd")),
-        unique_text: cross_binutils
+        unique_text: cross_binutils || crate::rustle_can_pad(tcx.sess)
             || tcx.sess.opts.unstable_opts.instrument_xray.as_ref().is_some_and(|x| !x.never),
         debug_compression: tcx.sess.opts.unstable_opts.debuginfo_compression,
         merge_asm: tcx.sess.target.binary_format == rustc_target::spec::BinaryFormat::Elf

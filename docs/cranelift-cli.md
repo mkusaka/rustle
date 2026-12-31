@@ -2227,15 +2227,29 @@ objects using the LP64D calling convention. For static musl links, use
 the backend path and `--musl` to check leaf imports, ABI validation and
 merged assembly and Rust objects under both thin and fat LTO.
 Cargo's `-Clinker-plugin-lto` for rlibs writes native objects with optional
-CLIF summaries in an excluded ELF section. No external LTO plugin or
-LLVM bitcode is used. Final links import eligible integer leaves
-from other codegen units and rlibs into local callers. The pass handles
+CLIF summaries in excluded ELF sections. No external LTO plugin or
+LLVM bitcode is used. Final links import eligible leaves from other
+codegen units and rlibs into local callers. The pass handles
 8-, 16-, 32- and 64-bit System V integer expressions with matching ABI
 signatures and up to four arguments. Supported operations include
 arithmetic and bitwise operations, shifts, rotates, byte swaps, bit
 counts, comparisons and integer conversions. Small conditionals become
 selects only when both paths are free of side effects and cannot trap.
-Loops and operations such as division and memory access stay native. Multiple definitions
+Loops, integer division and memory accesses stay native.
+
+The scalar floating-point pass accepts up to four arguments with the
+same type as the result, either `f32` or `f64`, using the System V
+calling convention. It preserves constant bits and operation order for
+addition, subtraction, multiplication, division, negation and absolute
+value. It skips conditional FP expressions, mixed types and conversions.
+The `.rustle.clif.fp.v1` section is separate from integer records in
+`.rustle.clif.v3`. Older consumers can still import integer leaves and
+call the native floating-point functions. The
+[float LTO probe](../tools/probe-float-lto.py) takes the compiler,
+plugin and one or more Linux target triples. Pass `--legacy` followed
+by a previous plugin path to check a mixed-version link.
+
+Multiple definitions
 of a symbol, including weak alternatives, prevent inlining across
 the participating Rust objects. For library outputs, calls to symbols
 on rustc's LTO export list stay intact so the dynamic linker can

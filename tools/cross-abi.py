@@ -54,6 +54,24 @@ fn rustle_softfloat(sess: &EarlySession) -> bool {
 # the identical CLIF type, including when both share a codegen unit.
 abi = src / "abi/mod.rs"
 text = abi.read_text()
+# On Windows ARM64, the helpers use ordinary consecutive x-registers
+# for 128-bit integer arguments and results. Keep the Windows calling
+# convention itself, but skip the x86-style by-reference/vector rewrite.
+for old, new in (
+    ("if self.tcx.sess.target.is_like_windows || self.tcx.sess.target.arch == Arch::S390x {",
+     "if indirect_i128 || self.tcx.sess.target.arch == Arch::S390x {"),
+    ("if ret_single_i128 && self.tcx.sess.target.is_like_windows {",
+     "if ret_single_i128 && indirect_i128 {"),
+):
+    if text.count(old) != 1:
+        raise SystemExit("Unexpected Windows i128 libcall adjustment")
+    text = text.replace(old, new)
+marker = "        let indirect_f128 = self.tcx.sess.target.arch == Arch::S390x"
+if text.count(marker) != 1:
+    raise SystemExit("Unexpected Windows f128 libcall adjustment")
+text = text.replace(marker, """        let indirect_i128 = self.tcx.sess.target.is_like_windows
+            && self.tcx.sess.target.arch != Arch::AArch64;
+""" + marker)
 anchor = "            returns[0].value_type = types::I64X2;"
 if text.count(anchor) != 1:
     raise SystemExit("Unexpected Windows i128 libcall return lowering")
@@ -556,6 +574,26 @@ after("abi/mod.rs", """fn rustle_stack_signature<'tcx>(
                     | ty::Ref(..) | ty::RawPtr(..) | ty::FnPtr(..)),
                 PassMode::Cast { ref cast, pad_i32_count: 0 }
                     if rustle_be8_scalar_cast(tcx, arg.layout, cast).is_some() => false,
+                PassMode::Cast { ref cast, pad_i32_count: 0 }
+                    if abi.conv == CanonAbi::C && !crate::rustle_be8_strict(tcx.sess)
+                        && matches!(arg.layout.ty.kind(), ty::Adt(def, _)
+                            if def.is_struct() && def.repr().c() && def.repr().pack.is_none())
+                        && cast.prefix.is_empty() && cast.rest_offset.is_none()
+                        && cast.rest.unit.kind == rustc_abi::RegKind::Float
+                        && matches!(cast.rest.unit.size.bytes(), 4 | 8)
+                        && cast.rest.total == arg.layout.size
+                        && arg.layout.align.bytes() == cast.rest.unit.size.bytes()
+                        && (1..=4).contains(&arg.layout.fields.count()) =>
+                {
+                    let cx = FullyMonomorphizedLayoutCx(tcx);
+                    let width = cast.rest.unit.size.bytes();
+                    (0..arg.layout.fields.count()).any(|i| {
+                        let field = arg.layout.field(&cx, i);
+                        !matches!(field.ty.kind(), ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64))
+                            || field.size.bytes() != width
+                            || arg.layout.fields.offset(i).bytes() != i as u64 * width
+                    })
+                }
                 // One or two native words transfer in memory order.
                 // Do not transfer uninitialized padding between fields.
                 PassMode::Cast { ref cast, pad_i32_count: 0 }
@@ -599,7 +637,8 @@ after("base.rs", "    fx.bcx.seal_all_blocks();", """
         };
         if dfg.values().any(|v| !scalar(dfg.value_type(v)))
             || dfg.signatures.values().any(|s| (s.returns.len() > 1
-                && (strict || s.returns.len() != 2 || s.returns.iter().any(|p| p.value_type != types::I64)))
+                && (strict || (!crate::abi::aarch64_hfa_params(&s.returns)
+                    && (s.returns.len() != 2 || s.returns.iter().any(|p| p.value_type != types::I64)))))
                 || s.params.iter().filter(|p| p.value_type.is_float()).skip(8)
                     .any(|p| p.value_type != types::F64)
                 || s.params.iter().filter(|p| p.value_type.is_int()).skip(8)
@@ -722,6 +761,150 @@ fn rustle_popcnt(fx: &mut FunctionCx<'_, '_, '_>, value: Value) -> Value {
 # full-word store into the incoming slot, then use only the type's layout.
 mode = src / "abi/pass_mode.rs"
 code = mode.read_text()
+# A scalable vector in a direct argument or return slot requires the
+# AAPCS64 SVE register convention. A fixed-width NEON register would
+# silently discard the high lanes on machines with a larger VL.
+if not legacy_half:
+    # AArch64 SVE has up to 2048 data bits per vector, hence at most 32
+    # bytes per predicate and 256 per data vector. Never infer size from the
+    # minimum Rust layout. Only private, dedicated stack slots are accepted.
+    after("value_and_place.rs", "        assert!(layout.is_sized());", """
+        if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+            && let Some(size) = Pointer::rustle_sve_size(layout.backend_repr)
+        {
+            return CPlace::for_ptr(fx.create_stack_slot(size, 16), layout);
+        }""")
+    with (src / "pointer.rs").open("a") as out:
+        out.write("""
+impl Pointer {
+    pub(crate) fn rustle_sve_size(repr: BackendRepr) -> Option<u32> {
+        match repr {
+            BackendRepr::SimdScalableVector { element, number_of_vectors, .. }
+                if number_of_vectors.0 == 1 => Some(if element.is_bool() { 32 } else { 256 }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn rustle_sve_address(
+        self,
+        fx: &mut FunctionCx<'_, '_, '_>,
+        repr: BackendRepr,
+    ) -> Value {
+        if let Some(size) = Self::rustle_sve_size(repr)
+            && let PointerBase::Stack(slot) = self.base
+            && self.offset == Offset32::new(0)
+            && fx.bcx.func.sized_stack_slots[slot].size == size
+        {
+            return self.get_addr(fx);
+        }
+        fx.tcx.dcx().fatal("Rustle requires a private stack slot for an SVE vector")
+    }
+}
+""")
+    after("value_and_place.rs", "                    CValueInner::ByRef(from_ptr, None) => {", """
+                        if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+                            && let Some(size) = Pointer::rustle_sve_size(dst_layout.backend_repr)
+                        {
+                            if Pointer::rustle_sve_size(from.layout().backend_repr) != Some(size) {
+                                fx.tcx.dcx().fatal("Rustle does not support mismatched SVE spills");
+                            }
+                            let src = from_ptr.rustle_sve_address(fx, from.layout().backend_repr);
+                            let dst = to_ptr.rustle_sve_address(fx, dst_layout.backend_repr);
+                            let flags = MemFlagsData::trusted();
+                            for offset in (0..size as i32).step_by(8) {
+                                let word = fx.bcx.ins().load(types::I64, flags, src, offset);
+                                fx.bcx.ins().store(flags, word, dst, offset);
+                            }
+                            return;
+                        }""")
+    names = ["rdffr.z", "wrffr", "pfirst.nxv16i1"]
+    names.extend(f"{op}.z.nxv16i1" for op in ("and", "bic", "eor", "nand", "nor", "orn", "orr"))
+    names.extend(f"ptest.{op}.nxv16i1" for op in ("any", "first", "last"))
+    names.extend(f"{op}.nxv16i1" for op in ("brka", "brkb", "brka.z", "brkb.z", "brkn.z", "brkpa.z", "brkpb.z"))
+    for lanes in (16, 8, 4, 2):
+        shape = f"nxv{lanes}i1"
+        names.append(f"dup.x.{shape}")
+        names.extend(f"{op}.n{bits}.{shape}" for op in ("sqincp", "sqdecp", "uqincp", "uqdecp")
+                     for bits in (32, 64))
+        names.extend(f"{op}.{shape}" for op in ("ptrue", "cntp", "pnext", "zip1", "zip2", "uzp1", "uzp2", "trn1", "trn2"))
+        if lanes < 16:
+            names.extend(f"convert.{direction}.svbool.{shape}" for direction in ("to", "from"))
+        names.extend(f"while{condition}.{shape}.i{bits}" for condition in ("lo", "ls", "lt", "le")
+                     for bits in (32, 64))
+    patterns = "\n        | ".join(f'"llvm.aarch64.sve.{name}"' for name in names)
+    arm = src / "intrinsics/llvm_aarch64.rs"
+    text = arm.read_text()
+    anchor = '        "llvm.aarch64.isb" => {'
+    if text.count(anchor) != 1:
+        raise SystemExit("Unexpected SVE predicate dispatcher")
+    body = Path(__file__).with_name("sve-predicates.rs").read_text()
+    array_ops = ("ld1", "st1", "dup.x", "add", "sub", "mul", "and", "orr", "eor",
+                 "smax", "umax", "smin", "umin", "index",
+                 "zip1", "zip2", "uzp1", "uzp2", "trn1", "trn2", "tbl", "splice", "ext",
+                 "sqadd.x", "uqadd.x", "sqsub.x", "uqsub.x", "sabd", "uabd", "smulh", "umulh",
+                 "abs", "neg", "cnt", "clz", "cls", "not", "rbit",
+                 "cmpeq", "cmpne", "cmpge", "cmpgt", "cmphs", "cmphi",
+                 "saddv", "uaddv", "smaxv", "sminv", "umaxv", "uminv", "orv", "eorv", "andv")
+    data = "\n        | ".join(f'"llvm.aarch64.sve.{op}.nxv{128 // bits}i{bits}"'
+                              for op in array_ops for bits in (8, 16, 32, 64))
+    fp_ops = ("ld1", "st1", "dup.x", "fadd", "fsub", "fmul", "fdiv",
+              "fmin", "fmax", "fminnm", "fmaxnm", "fabs", "fneg", "fsqrt",
+              "fcmpeq", "fcmpne", "fcmpge", "fcmpgt", "fcmpuo")
+    data += "".join(f'\n        | "llvm.aarch64.sve.{op}.nxv{128 // bits}f{bits}"'
+                    for op in fp_ops for bits in (32, 64))
+    data += "".join(f'\n        | "llvm.aarch64.sve.compact.nxv{128 // bits}i{bits}"'
+                    for bits in (32, 64))
+    arrays = Path(__file__).with_name("sve-array.rs").read_text()
+    arm.write_text(text.replace(anchor, "        " + patterns + body + "        " + data + arrays + anchor))
+    # stdarch's svsel_b uses the generic simd_select intrinsic.
+    simd = src / "intrinsics/simd.rs"
+    text = simd.read_text()
+    anchor = "        sym::simd_select => {"
+    if text.count(anchor) != 1:
+        raise SystemExit("Unexpected SVE predicate selection dispatcher")
+    simd.write_text(text.replace(anchor, """        sym::simd_select if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+            && fx.pointer_type == types::I64
+            && matches!(ret.layout().backend_repr, BackendRepr::SimdScalableVector { .. }) =>
+        {
+            intrinsic_args!(fx, args => (mask, a, b); intrinsic);
+            let mut inputs = Vec::new();
+            for value in [mask, a, b] {
+                let Some((ptr, None)) = value.try_to_ptr() else {
+                    fx.tcx.dcx().fatal("Rustle requires an addressable SVE predicate");
+                };
+                inputs.push(ptr.rustle_sve_address(fx, value.layout().backend_repr));
+            }
+            let Some(ptr) = ret.try_to_ptr() else {
+                fx.tcx.dcx().fatal("Rustle requires an addressable SVE result");
+            };
+            inputs.push(ptr.rustle_sve_address(fx, ret.layout().backend_repr));
+            let BackendRepr::SimdScalableVector { element, count, .. } = ret.layout().backend_repr else { unreachable!() };
+            // Load all inputs before writing the result, including in-place selections.
+            let words = if element.is_bool() {
+                [0x8580_0000, 0x8580_0021, 0x8580_0042, 0x2502_4230, 0xe580_0060]
+            } else {
+                let size: u32 = match count.as_u32() {
+                    16 => 0, 8 => 1, 4 => 2, 2 => 3,
+                    _ => fx.tcx.dcx().fatal("Rustle requires a full SVE data vector"),
+                };
+                [0x8580_0000, 0x8580_4020, 0x8580_4041, 0x0521_c000 | (size << 22), 0xe580_4060]
+            };
+            let _ = super::llvm_aarch64::rustle_arm_system_leaf(fx, &words, &inputs, 0);
+        }
+""" + anchor))
+
+    anchor = "PassMode::Direct(attrs) => match self.layout.backend_repr {"
+    if code.count(anchor) != 2:
+        raise SystemExit("Unexpected scalable-vector argument or return lowering")
+    code = code.replace(anchor, anchor + """
+                BackendRepr::SimdScalableVector { .. }
+                    if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 =>
+                {
+                    tcx.dcx().fatal(format!(
+                        "Rustle does not support the AArch64 scalable-vector ABI for `{}`",
+                        self.layout.ty
+                    ));
+                }""")
 for anchor, replacement, expected in (
     ("fn cast_target_to_abi_params(cast: &CastTarget)",
      "fn cast_target_to_abi_params(cast: &CastTarget, be8: bool)", 1),
@@ -780,6 +963,42 @@ for name, body in (
     if code.count(anchor) != 1:
         raise SystemExit("Unexpected BE8 scalar pass mode")
     code = code.replace(anchor, body + anchor)
+
+# RV64 LP64D uses Cast for C scalar floating-point parameters and
+# results even when the sole register already has the Rust value type.
+# Keep these in SSA. Integer carriers, including varargs and exhausted
+# FP register banks, and all aggregates still use the normal cast path.
+code += """
+fn rustle_rv64_scalar_fp<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    layout: TyAndLayout<'tcx>,
+    params: &[(Size, AbiParam)],
+) -> bool {
+    if tcx.sess.target.arch != rustc_target::spec::Arch::RiscV64
+        || crate::rustle_softfloat(tcx.sess)
+    {
+        return false;
+    }
+    let ty = match layout.ty.kind() {
+        ty::Float(ty::FloatTy::F32) => types::F32,
+        ty::Float(ty::FloatTy::F64) => types::F64,
+        _ => return false,
+    };
+    params == [(Size::ZERO, AbiParam::new(ty))]
+}
+"""
+for name, body in (
+    ("params", """
+    if rustle_rv64_scalar_fp(fx.tcx, arg.layout(), &params) {
+        return smallvec![arg.load_scalar(fx)];
+    }"""),
+    ("abi_params", """
+    if rustle_rv64_scalar_fp(fx.tcx, layout, &abi_params) {
+        return CValue::by_val(block_params[0], layout);
+    }"""),
+):
+    anchor = f"    let {name} = cast_target_to_abi_params(cast, crate::rustle_be8(fx.tcx.sess));"
+    code = code.replace(anchor, anchor + body)
 mode.write_text(code)
 
 # Rust's scalar LP64 helpers use the same integer register ABI as the

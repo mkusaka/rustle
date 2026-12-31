@@ -56,14 +56,24 @@ class Runtime:
                 assert word in (0x14000000, 0x94000000) and (dest - pc) % 4 == 0
                 word |= (dest - pc) >> 2 & 0x3ffffff
             elif kind == 4:  # PAGEBASE_REL21
-                assert word & 0xffffffe0 == 0x90000000
-                pages = (dest >> 12) - (pc >> 12)
-                word |= (pages & 3) << 29 | (pages >> 2 & 0x7ffff) << 5
+                assert word & 0x9f000000 == 0x90000000
+                # COFF's unrelocated ADRP stores a signed byte addend.
+                # Apply it to the symbol before taking the page difference.
+                immediate = ((word >> 5 & 0x7ffff) << 2) | (word >> 29 & 3)
+                addend = (immediate ^ (1 << 20)) - (1 << 20)
+                pages = ((dest + addend) >> 12) - (pc >> 12)
+                word = (word & 0x9f00001f) | (pages & 3) << 29 | (pages >> 2 & 0x7ffff) << 5
             elif kind in (6, 7):  # PAGEOFFSET_12A and PAGEOFFSET_12L
-                assert word & 0x3ffc00 == 0
-                scale = word >> 30 if kind == 7 else 0
-                assert dest % (1 << scale) == 0
-                word |= (dest & 4095) >> scale << 10
+                if kind == 6:
+                    assert word & 0x7fc00000 == 0x11000000
+                    scale = 0
+                else:
+                    assert word & 0x3b000000 == 0x39000000
+                    # SIMD Q loads and stores encode a 16-byte unit.
+                    scale = 4 if word & 0x04800000 == 0x04800000 else word >> 30
+                address = dest + ((word >> 10 & 0xfff) << scale)
+                assert address % (1 << scale) == 0
+                word = (word & ~0x3ffc00) | (address & 4095) >> scale << 10
             else:
                 raise AssertionError((name, ref, kind))
             struct.pack_into("<I", code, pos, word)

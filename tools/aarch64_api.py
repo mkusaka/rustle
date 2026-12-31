@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 
-def run(source, expected, *, emulate=False):
+def run(source, expected, *, emulate=False, levels=(0, 3)):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
     parser.add_argument("plugin", type=Path)
@@ -27,7 +27,7 @@ def run(source, expected, *, emulate=False):
     with tempfile.TemporaryDirectory() as cwd:
         for libc in ("gnu", "musl"):
             target = "aarch64-unknown-linux-" + libc
-            for level in (0, 3):
+            for level in levels:
                 subprocess.run([compiler, probe, "--edition=2024", "--target", target,
                                 f"-Zcodegen-backend={plugin}", f"-Copt-level={level}", "-Ccodegen-units=1",
                                 f"-Clinker={linker}", "-Clink-arg=-fuse-ld=bfd", "-Zunstable-options",

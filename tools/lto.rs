@@ -1,4 +1,4 @@
-//! CLIF link-time optimization of closed integer leaf functions.
+//! CLIF link-time optimization of closed integer and scalar floating-point leaf functions.
 use super::*;
 use cranelift_codegen::inline::{Inline, InlineCommand};
 use cranelift_codegen::ir::{self, InstructionData, Opcode};
@@ -12,6 +12,31 @@ use std::fs;
 use std::process::Command;
 use std::sync::Mutex;
 pub(super) const SECTION: &[u8] = b".rustle.clif.v3";
+pub(super) const FP_SECTION: &[u8] = b".rustle.clif.fp.v1";
+
+// v3 consumers must still be able to import the integer records in new
+// archives. Keep the native code and a separate excluded section for FP.
+// Both use the local stream's symbol + length + payload framing.
+fn fp_type(tag: u8) -> Option<ir::Type> {
+    match tag {
+        33 => Some(types::F32),
+        34 => Some(types::F64),
+        _ => None,
+    }
+}
+
+pub(super) fn sections(mut data: &[u8]) -> [(&'static [u8], Vec<u8>); 2] {
+    let mut sections = [(SECTION, Vec::new()), (FP_SECTION, Vec::new())];
+    while !data.is_empty() {
+        // Only freshly encoded local records reach the object writer.
+        let (_, body, rest) = record_parts(data).expect("locally encoded CLIF record");
+        let fp = fp_type(body[0]).is_some();
+        sections[fp as usize].1.extend_from_slice(&data[..data.len() - rest.len()]);
+        data = rest;
+    }
+    sections
+}
+
 #[derive(Default)]
 pub(crate) struct Index {
     rv64_lp64: bool,
@@ -59,8 +84,8 @@ impl Index {
     }
 }
 
-// Only serialize pure, non-trapping integer expressions. A conditional
-// can become a select only if both paths meet that same requirement.
+// Serialize only pure expressions. Integer branches can become selects
+// when both paths are non-trapping. Never speculate FP operations.
 pub(super) fn record(module: &mut AotModule, f: &CodegenedFunction) {
     let Some(name) = &module
         .module
@@ -121,10 +146,23 @@ fn encode(f: &Function) -> Option<Vec<u8>> {
             .into_iter()
             .find(|&tag| abi(tag).as_ref() == Some(p))
     };
-    let mut bytes = vec![param(&sig.returns[0])?, sig.params.len() as u8];
-    for p in &sig.params {
-        bytes.push(param(p)?);
-    }
+    let ret = &sig.returns[0];
+    let bytes = if let Some(tag) = [33, 34]
+        .into_iter()
+        .find(|&tag| ret == &AbiParam::new(fp_type(tag).unwrap()))
+    {
+        // A homogeneous signature and expression tree need no conversions.
+        if sig.params.iter().any(|p| p != ret) {
+            return None;
+        }
+        vec![tag, sig.params.len() as u8]
+    } else {
+        let mut bytes = vec![param(ret)?, sig.params.len() as u8];
+        for p in &sig.params {
+            bytes.push(param(p)?);
+        }
+        bytes
+    };
     let entry = f.layout.entry_block()?;
     let params = f.dfg.block_params(entry);
     if params.len() != sig.params.len() {
@@ -172,6 +210,7 @@ impl Expression {
     fn path(&mut self, f: &Function, block: ir::Block, mut values: Vec<(Value, u8)>) -> Option<u8> {
         // A single budget across the entire expansion also rejects loops.
         self.budget = self.budget.checked_sub(1)?;
+        let fp = fp_type(self.bytes[0]);
         for inst in f.layout.block_insts(block) {
             let id = |v| {
                 let v = f.dfg.resolve_aliases(v);
@@ -196,7 +235,7 @@ impl Expression {
                 }
                 InstructionData::Brif {
                     blocks: [yes, no], ..
-                } if op == Opcode::Brif => {
+                } if op == Opcode::Brif && fp.is_none() => {
                     let cond = id(*f.dfg.inst_args(inst).first()?)?;
                     let yes = follow(yes)?;
                     let no = follow(no)?;
@@ -210,6 +249,40 @@ impl Expression {
                 return None;
             };
             let ty = f.dfg.value_type(result);
+            if let Some(expected) = fp {
+                if ty != expected {
+                    return None;
+                }
+                let value = match f.dfg.insts[inst] {
+                    InstructionData::UnaryIeee32 { imm, .. } if op == Opcode::F32const => {
+                        self.emit(&[&[33u8][..], &imm.bits().to_le_bytes()].concat())?
+                    }
+                    InstructionData::UnaryIeee64 { imm, .. } if op == Opcode::F64const => {
+                        self.emit(&[&[33u8][..], &imm.bits().to_le_bytes()].concat())?
+                    }
+                    InstructionData::Binary { args, .. } => {
+                        let tag = match op {
+                            Opcode::Fadd => 34,
+                            Opcode::Fsub => 35,
+                            Opcode::Fmul => 36,
+                            Opcode::Fdiv => 37,
+                            _ => return None,
+                        };
+                        self.emit(&[tag, id(args[0])?, id(args[1])?])?
+                    }
+                    InstructionData::Unary { arg, .. } => {
+                        let tag = match op {
+                            Opcode::Fneg => 38,
+                            Opcode::Fabs => 39,
+                            _ => return None,
+                        };
+                        self.emit(&[tag, id(arg)?])?
+                    }
+                    _ => return None,
+                };
+                values.push((result, value));
+                continue;
+            }
             let n = ty.bytes() as u8;
             if width(n)? != ty {
                 return None;
@@ -273,7 +346,9 @@ fn decode(
     config: cranelift_codegen::isa::TargetFrontendConfig,
 ) -> Option<Function> {
     use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-    let ret = abi(*bytes.first()?)?;
+    let tag = *bytes.first()?;
+    let fp = fp_type(tag);
+    let ret = if let Some(ty) = fp { AbiParam::new(ty) } else { abi(tag)? };
     let ty = ret.value_type;
     let count = usize::from(*bytes.get(1)?);
     if count > 4 {
@@ -282,10 +357,14 @@ fn decode(
     bytes = &bytes[2..];
     let mut f = Function::new();
     f.signature.call_conv = CallConv::SystemV;
-    for &n in bytes.get(..count)? {
-        f.signature.params.push(abi(n)?);
+    if fp.is_some() {
+        f.signature.params.resize(count, ret);
+    } else {
+        for &n in bytes.get(..count)? {
+            f.signature.params.push(abi(n)?);
+        }
+        bytes = &bytes[count..];
     }
-    bytes = &bytes[count..];
     f.signature.returns.push(ret);
     let mut cx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut f, &mut cx);
@@ -297,7 +376,36 @@ fn decode(
     loop {
         let (&tag, rest) = bytes.split_first()?;
         bytes = rest;
+        if tag != 7 && fp.is_some() != matches!(tag, 33..=39) {
+            return None;
+        }
         let result = match tag {
+            33 if ty == types::F32 => {
+                let bits = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
+                bytes = &bytes[4..];
+                b.ins().f32const(ir::immediates::Ieee32::with_bits(bits))
+            }
+            33 if ty == types::F64 => {
+                let bits = u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?);
+                bytes = &bytes[8..];
+                b.ins().f64const(ir::immediates::Ieee64::with_bits(bits))
+            }
+            34..=37 => {
+                let x = *values.get(usize::from(*bytes.first()?))?;
+                let y = *values.get(usize::from(*bytes.get(1)?))?;
+                bytes = &bytes[2..];
+                match tag {
+                    34 => b.ins().fadd(x, y),
+                    35 => b.ins().fsub(x, y),
+                    36 => b.ins().fmul(x, y),
+                    _ => b.ins().fdiv(x, y),
+                }
+            }
+            38 | 39 => {
+                let x = *values.get(usize::from(*bytes.first()?))?;
+                bytes = &bytes[1..];
+                if tag == 38 { b.ins().fneg(x) } else { b.ins().fabs(x) }
+            }
             0 => {
                 let ty = width(*bytes.first()?)?;
                 bytes = &bytes[1..];
@@ -377,19 +485,26 @@ fn decode(
 type Config = cranelift_codegen::isa::TargetFrontendConfig;
 type Result<T> = std::result::Result<T, String>;
 
+fn record_parts(data: &[u8]) -> Result<(&str, &[u8], &[u8])> {
+    let end = data.iter().position(|&x| x == 0).ok_or("invalid CLIF symbol")?;
+    let name = std::str::from_utf8(&data[..end]).map_err(|e| e.to_string())?;
+    let n = usize::from(*data.get(end + 1).ok_or("missing CLIF length")?);
+    let payload = data.get(end + 2..end + 2 + n).ok_or("invalid CLIF length")?;
+    Ok((name, payload, &data[end + 2 + n..]))
+}
+
 fn import(
     index: &mut Index,
     mut data: &[u8],
     config: Config,
-    object: Option<&object::File<'_>>,
+    object: Option<(&object::File<'_>, bool)>,
 ) -> Result<()> {
     while !data.is_empty() {
-        let end = data
-            .iter()
-            .position(|&x| x == 0)
-            .ok_or("invalid CLIF symbol")?;
-        let name = std::str::from_utf8(&data[..end]).map_err(|e| e.to_string())?;
-        if let Some(obj) = object {
+        let (name, payload, rest) = record_parts(data)?;
+        if let Some((obj, fp)) = object {
+            if fp != payload.first().copied().and_then(fp_type).is_some() {
+                return Err("invalid CLIF expression section".into());
+            }
             if !obj.symbols().any(|s| {
                 s.is_definition()
                     && s.is_global()
@@ -400,17 +515,13 @@ fn import(
                 return Err("missing strong CLIF definition".into());
             }
         }
-        let n = usize::from(*data.get(end + 1).ok_or("missing CLIF length")?);
-        let payload = data
-            .get(end + 2..end + 2 + n)
-            .ok_or("invalid CLIF length")?;
         let body = decode(payload, config).ok_or("invalid CLIF expression")?;
         index
             .bodies
             .entry(name.into())
             .and_modify(|x| *x = None)
             .or_insert(Some(body));
-        data = &data[end + 2 + n..];
+        data = rest;
     }
     Ok(())
 }
@@ -454,6 +565,9 @@ impl Inline for Imports<'_> {
         }
         if std::env::var_os("RUSTLE_TRACE").is_some_and(|x| x == "1") {
             eprintln!("rustle-clif: inlined a CLIF LTO leaf");
+            if body.signature.returns[0].value_type.is_float() {
+                eprintln!("rustle-clif: imported scalar FP leaf {name}");
+            }
         }
         InlineCommand::Inline {
             callee: Cow::Borrowed(body),
@@ -527,12 +641,13 @@ fn dependencies(
                 }
             }
             for section in obj.sections() {
-                if section.name_bytes().ok() == Some(SECTION) {
+                let name = section.name_bytes().ok();
+                if name == Some(SECTION) || name == Some(FP_SECTION) {
                     import(
                         index,
                         section.data().map_err(|e| e.to_string())?,
                         config,
-                        Some(&obj),
+                        Some((&obj, name == Some(FP_SECTION))),
                     )?;
                 }
             }

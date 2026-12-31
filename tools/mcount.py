@@ -1,4 +1,4 @@
-"""Instrument x86-64, AArch64 and RV64 Linux MIR function entries for mcount."""
+"""Instrument x86-64, AArch64 and RV64 ELF MIR function entries for mcount."""
 from pathlib import Path
 import sys
 
@@ -17,19 +17,20 @@ def insert_after(file, anchor, code):
 # SysV tail-call lowering enables frame pointers for every x86-64 CGU.
 insert_after("lib.rs", "    let target_tuple = crate::target_tuple(sess);", """
     use rustc_session::config::InstrumentMcount;
+    let target = sess.opts.target_triple.to_string();
     match sess.opts.unstable_opts.instrument_mcount {
         InstrumentMcount::Disabled => {}
         InstrumentMcount::Mcount(opts)
             if !jit && !opts.no_call && !opts.record
+                && sess.target.pointer_width == 64
                 && ((sess.target.arch == rustc_target::spec::Arch::X86_64
-                        && sess.target.env == rustc_target::spec::Env::Gnu)
-                    || matches!(sess.opts.target_triple.to_string().as_str(),
-                        "aarch64-unknown-linux-gnu" | "riscv64gc-unknown-linux-gnu"
-                        | "aarch64-unknown-linux-musl" | "riscv64gc-unknown-linux-musl"))
-                && sess.target.os == rustc_target::spec::Os::Linux
-                && sess.target.pointer_width == 64 => {}
+                        && sess.target.env == rustc_target::spec::Env::Gnu
+                        && sess.target.os == rustc_target::spec::Os::Linux)
+                    || crate::rustle_linux_arm64(&target)
+                    || crate::rustle_linux_rv64(&target)
+                    || crate::toolchain::rustle_bare_binutils(&target)) => {}
         InstrumentMcount::Mcount(_) => sess.dcx().fatal(
-            "mcount requires AOT on x86-64 GNU/Linux or on AArch64 or RV64GC Linux with GNU or musl"),
+            "mcount requires AOT on a supported Linux, bare-metal or NuttX ELF64 target"),
         InstrumentMcount::Fentry(opts)
             if !jit && !opts.no_call && !opts.record && crate::rustle_can_pad(sess) => {}
         InstrumentMcount::Fentry(_) => sess.dcx().fatal(

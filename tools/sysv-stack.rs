@@ -10,7 +10,7 @@ enum RustleStackFix {
     PackF32,
     DarwinWideMember,
     DarwinHalf { bfloat: bool },
-    PackF16(usize),
+    PackFields(usize, Type),
     StackWord(Type),
     ZShort,
     ZMoveFp(usize),
@@ -99,13 +99,35 @@ fn rustle_stack_fixes<'tcx>(
         if abi.conv == CanonAbi::C && !crate::rustle_be8_strict(tcx.sess) {
             aarch64_gp_fixes(tcx, abi, &mut fixes);
         }
-        let params = abi.args.iter().flat_map(|arg| arg.get_abi_param(tcx));
-        let (mut gp, mut fp) = (0, 0);
-        for (i, param) in params.enumerate() {
-            let bank = if param.value_type.is_float() { &mut fp } else { &mut gp };
-            *bank += 1;
-            if *bank > 8 && param.value_type.bytes() < 8 {
-                fixes.push((i, RustleStackFix::StackWord(param.value_type)));
+        let (mut gp, mut fp, mut index) = (0, 0, 0);
+        for arg in abi.args.iter() {
+            let params = arg.get_abi_param(tcx);
+            let n = params.len();
+            if matches!(arg.mode, PassMode::Cast { .. }) && aarch64_hfa_params(&params)
+                && fp + n > 8
+            {
+                // Exhaust the SIMD bank before spilling the entire record.
+                // Unlike scalar spills, the last odd single is at offset
+                // zero in its word, with padding after the final field.
+                for _ in fp..8 {
+                    fixes.push((index, RustleStackFix::SkipV));
+                }
+                fp = 8;
+                if params[0].value_type == types::F32 {
+                    for start in (0..n).step_by(2) {
+                        fixes.push((index + start, RustleStackFix::PackFields((n - start).min(2), types::F32)));
+                    }
+                }
+                index += n;
+                continue;
+            }
+            for param in params {
+                let bank = if param.value_type.is_float() { &mut fp } else { &mut gp };
+                *bank += 1;
+                if *bank > 8 && param.value_type.bytes() < 8 {
+                    fixes.push((index, RustleStackFix::StackWord(param.value_type)));
+                }
+                index += 1;
             }
         }
         fixes.sort_by_key(|&(index, _)| index);
@@ -299,7 +321,7 @@ fn rustle_stack_signature<'tcx>(
             RustleStackFix::StackWord(types::F16 | types::F32) => params[index] = AbiParam::new(types::F64),
             RustleStackFix::StackWord(_) => params[index] = AbiParam::new(types::I64),
             RustleStackFix::SkipV => params.insert(index, AbiParam::new(types::F64)),
-            RustleStackFix::PackF16(count) => {
+            RustleStackFix::PackFields(count, _) => {
                 params[index] = AbiParam::new(types::F64);
                 params.drain(index + 1..index + count);
             }
@@ -356,12 +378,12 @@ fn rustle_stack_args<'tcx>(
                 let zero = cranelift_codegen::ir::immediates::Ieee64::with_bits(0);
                 args.insert(index, fx.bcx.ins().f64const(zero));
             }
-            RustleStackFix::PackF16(count) => {
+            RustleStackFix::PackFields(count, ty) => {
                 let slot = fx.create_stack_slot(8, 8);
                 let zero = fx.bcx.ins().iconst(types::I64, 0);
                 slot.store(fx, zero, MemFlagsData::trusted());
                 for (i, value) in args.drain(index..index + count).enumerate() {
-                    let field = slot.offset_i64(fx, (2 * i) as i64);
+                    let field = slot.offset_i64(fx, i as i64 * i64::from(ty.bytes()));
                     field.store(fx, value, MemFlagsData::trusted());
                 }
                 args.insert(index, slot.load(fx, types::F64, MemFlagsData::trusted()));
@@ -513,7 +535,7 @@ fn rustle_frame(name: &str, stack: u64, align: u64, size: u64, cfi: bool) -> Str
 }
 
 
-fn aarch64_hfa_params(params: &[AbiParam]) -> bool {
+pub(crate) fn aarch64_hfa_params(params: &[AbiParam]) -> bool {
     (1..=4).contains(&params.len())
         && matches!(params[0].value_type, types::F32 | types::F64)
         && params.iter().all(|p| p.value_type == params[0].value_type)
@@ -718,7 +740,7 @@ fn aarch64_hfa_fixes<'tcx>(
         if half && ((apple_unnamed && matches!(arg.mode, PassMode::Cast { .. }))
             || (spill && n > 1 && !tcx.sess.target.is_like_darwin))
         {
-            fixes.push((index, RustleStackFix::PackF16(n)));
+            fixes.push((index, RustleStackFix::PackFields(n, types::F16)));
         }
         // Non-Apple CLIF rounds each scalar spill up to 8 bytes.
         if hfa && params[0].value_type == types::F32

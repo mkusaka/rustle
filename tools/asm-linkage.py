@@ -19,3 +19,60 @@ for arg, extra in (
         raise SystemExit("Unexpected Cranelift assembly object arguments")
     text = text.replace(arg, arg + "\n" + extra)
 source.write_text(text.replace(anchor, anchor + hook) + "\n" + Path(__file__).with_suffix(".rs").read_text())
+
+# Windows ARM64 cross builds have neither a native assembler named
+# link.exe nor an ELF-compatible final linker. Import only self-contained
+# text from GNU as directly into the COFF product, before serializing it.
+def patch(path, edits):
+    text = path.read_text()
+    for old, new in edits:
+        if text.count(old) != 1:
+            raise SystemExit(f"Unexpected Windows ARM64 assembly hook near {old}")
+        text = text.replace(old, new)
+    path.write_text(text)
+
+
+patch(source.parent.parent / "global_asm.rs", [
+    ("    assembler: PathBuf,", "    assembler: PathBuf,\n    pub(crate) windows_text: Option<bool>,"),
+    ("        GlobalAsmConfig {\n", """        let mut config = GlobalAsmConfig {
+            windows_text: (cfg!(target_os = "linux")
+                && sess.opts.cg.linker.is_none() && !sess.panic_strategy().unwinds()
+                && matches!(sess.opts.target_triple.to_string().as_str(),
+                    "aarch64-pc-windows-msvc" | "aarch64-pc-windows-gnullvm")
+            ).then_some(sess.opts.cg.save_temps),
+"""),
+    ("        }\n    }\n}\n\npub(crate) fn compile_global_asm(", """        };
+        if config.windows_text.is_some() {
+            config.assembler = PathBuf::from(if cfg!(target_arch = "aarch64") {
+                "as"
+            } else {
+                "aarch64-linux-gnu-as"
+            });
+        }
+        config
+    }
+}
+
+pub(crate) fn compile_global_asm("""),
+])
+patch(source, [
+    ("    objcopy: &std::path::Path,\n    producer_str: &str,",
+     "    objcopy: &std::path::Path,\n    windows_text: Option<bool>,\n    producer_str: &str,"),
+    ("            &aot_module.objcopy,",
+     "            &aot_module.objcopy,\n            aot_module.global_asm_config.windows_text,"),
+    (anchor, """    let global_asm_object = match (global_asm_object, windows_text) {
+        (Some(path), Some(save_temps)) => {
+            let result = rustle_windows_arm_text(&mut product.object, &path);
+            if !save_temps {
+                let _ = std::fs::remove_file(path);
+            }
+            result?;
+            None
+        }
+        (path, _) => path,
+    };
+
+""" + anchor),
+])
+with source.open("a") as f:
+    f.write("\n" + Path(__file__).with_name("winarm64-asm.rs").read_text())

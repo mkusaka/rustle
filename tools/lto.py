@@ -124,12 +124,15 @@ anchor = "            &aot_module.producer,"
 replace(aot, anchor, anchor + "\n            &aot_module.summaries,")
 anchor = "    let (mut product, entry_pads) = module.finish();"
 replace(aot, anchor, anchor + """
-    if !summaries.is_empty() {
-        let id = product.object.add_section(Vec::new(), lto::SECTION.to_vec(), object::SectionKind::Other);
+    for (name, data) in lto::sections(summaries) {
+        if data.is_empty() {
+            continue;
+        }
+        let id = product.object.add_section(Vec::new(), name.to_vec(), object::SectionKind::Other);
         product.object.section_mut(id).flags = object::SectionFlags::Elf {
             sh_flags: object::elf::SHF_EXCLUDE, sh_type: object::elf::SHT_PROGBITS,
         };
-        product.object.set_section_data(id, summaries.to_vec(), 1);
+        product.object.set_section_data(id, data, 1);
     }""")
 replace(aot, "type ModuleBuffer = Infallible;", "type ModuleBuffer = lto::Buffer;")
 replace(aot, "type ThinData = Infallible;", "type ThinData = lto::Index;")

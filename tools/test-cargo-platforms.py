@@ -1,4 +1,4 @@
-"""Probe Cargo's platform discovery through a Rustle compiler wrapper."""
+"""Probe Cargo's platform discovery through one or more Rustle compiler wrappers."""
 import argparse
 from difflib import unified_diff
 import os
@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 
 
-def compare(reference, target, args, result, sysroot):
+def baseline(reference, target, args, sysroot):
     # Compare both target defaults and the flags the wrapper passes to
     # actual compilations. Do not discard duplicate file names or reorder cfg.
     def query(*extra):
@@ -19,14 +19,18 @@ def compare(reference, target, args, result, sysroot):
         effective = query("-Ctarget-feature=+crt-static", "-Clink-self-contained=yes")
     if defaults != effective:
         print(f"{target} reference defaults differ from the static CRT configuration")
+    return defaults, effective
+
+
+def compare(wrapper, target, result, defaults, effective):
     if effective != result:
-        print(f"{target} platform mismatch")
+        print(f"{wrapper.name}: {target} platform mismatch")
         print("".join(unified_diff(effective.decode().splitlines(True),
                                    result.decode().splitlines(True), "reference", "Rustle")))
     return defaults == result, effective == result
 
 
-def main(compiler, plugin, wrapper, reference=None):
+def main(compiler, plugin, wrapper, reference=None, also_wrapper=()):
     env = dict(os.environ, RUSTC_BOOTSTRAP="1", RUSTLE_WRAPPING="1",
                RUSTLE_ENGINE="cranelift", RUSTLE_CLIF_ONLY="1",
                RUSTLE_CLIF_BACKEND=str(plugin))
@@ -39,31 +43,44 @@ def main(compiler, plugin, wrapper, reference=None):
         sysroot = env.get("RUSTLE_SYSROOT") or subprocess.check_output(
             [compiler, f"-Zcodegen-backend={plugin}", "--print=sysroot"], env=env,
             text=True, timeout=60).strip()
-    raw_matches = matches = 0
+    wrappers = [wrapper, *also_wrapper]
+    raw_matches = [0] * len(wrappers)
+    matches = [0] * len(wrappers)
     for target in targets:
-        cmd = [wrapper, compiler, "-", "--crate-name", "___", "--print=file-names",
+        args = ["-", "--crate-name", "___", "--print=file-names",
                "--target", target, "--crate-type", "bin", "--crate-type", "rlib",
                "--crate-type", "dylib", "--crate-type", "cdylib", "--crate-type", "staticlib",
                "--crate-type", "proc-macro", "--print=sysroot", "--print=split-debuginfo",
                "--print=crate-name", "--print=cfg", "-Wwarnings"]
-        result = subprocess.run(cmd, input=b"", capture_output=True, env=env, timeout=60)
-        keys = {line.partition("=")[0] for line in result.stdout.decode().splitlines()}
-        if result.returncode or not {"___", "target_arch", "target_pointer_width", "target_os"} <= keys:
-            raise RuntimeError(f"{target} platform discovery failed: {result.stderr}")
         if reference:
-            raw, effective = compare(reference, target, cmd[2:], result.stdout, sysroot)
-            raw_matches += raw
-            matches += effective
-    if reference:
-        print(f"Matching stdout for {raw_matches}/{len(targets)} default and "
-              f"{matches}/{len(targets)} effective configurations")
-        if matches != len(targets):
-            raise SystemExit(1)
-    print(f"Cargo platform discovery passed through {wrapper.name} for {len(targets)} targets")
+            expected = baseline(reference, target, args, sysroot)
+        for index, driver in enumerate(wrappers):
+            result = subprocess.run([driver, compiler, *args], input=b"", capture_output=True,
+                                    env=env, timeout=60)
+            keys = {line.partition("=")[0] for line in result.stdout.decode().splitlines()}
+            if result.returncode or not {"___", "target_arch", "target_pointer_width", "target_os"} <= keys:
+                raise RuntimeError(f"{driver.name}: {target} platform discovery failed: {result.stderr}")
+            if reference:
+                raw, effective = compare(driver, target, result.stdout, *expected)
+                raw_matches[index] += raw
+                matches[index] += effective
+    for index, driver in enumerate(wrappers):
+        if reference:
+            prefix = f"{driver.name}: " if len(wrappers) > 1 else ""
+            print(f"{prefix}Matching stdout for {raw_matches[index]}/{len(targets)} default "
+                  f"and {matches[index]}/{len(targets)} effective configurations")
+            if matches[index] != len(targets):
+                continue
+        print(f"Cargo platform discovery passed through {driver.name} for {len(targets)} targets")
+    if reference and any(total != len(targets) for total in matches):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("compiler", "plugin", "wrapper", "--reference"):
         parser.add_argument(arg, type=lambda path: Path(path).resolve(strict=True))
+    parser.add_argument("--also-wrapper", action="append", default=[],
+                        type=lambda path: Path(path).resolve(strict=True),
+                        help="Check another driver against the same reference output per target")
     main(**vars(parser.parse_args()))

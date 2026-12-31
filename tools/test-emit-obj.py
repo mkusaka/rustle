@@ -376,3 +376,24 @@ int main(void) {
             run("gcc", "-fuse-ld=bfd", "-Wl,--gc-sections", f"-DOFFSET={offset}",
                 "entry.c", obj, "-o", "hook")
             run(root / "hook")
+
+    # The intermediate ld -r that merges global assembly must not
+    # coalesce CLIF's repeated .text and .data subsection names.
+    (root / "gc.rs").write_text("""
+#![no_std]
+#[unsafe(no_mangle)] pub static mut LIVE: u64 = 3;
+#[unsafe(no_mangle)] pub static mut DEAD: u64 = 99;
+#[unsafe(no_mangle)] pub extern "C" fn cold(x: u64) -> u64 { x }
+#[unsafe(no_mangle)] pub extern "C" fn bump(x: u64) -> u64 { x.wrapping_add(4) }
+core::arch::global_asm!(
+    ".text", ".globl _start", "_start:", "mov rdi, qword ptr [rip+LIVE]",
+    "call bump", "sub eax, 7", "mov edi, eax", "mov eax, 60", "syscall");
+""")
+    run(*rustc, "-Cpanic=abort", "-Zfunction-sections=yes", "--crate-type=lib", "--emit=obj,asm", "gc.rs")
+    run("as", "--64", "--fatal-warnings", "gc.s", "-o", "gc-asm.o")
+    for obj in ("gc.o", "gc-asm.o"):
+        run("ld.bfd", "--gc-sections", obj, "-o", "from-gc")
+        run(root / "from-gc")
+        symbols = subprocess.check_output(["nm", "--defined-only", "from-gc"], cwd=root).split()
+        if b"cold" in symbols or b"DEAD" in symbols or not {b"bump", b"LIVE"}.issubset(symbols):
+            raise SystemExit(f"Incorrect function or data section GC in {obj}")

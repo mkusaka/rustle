@@ -70,6 +70,23 @@ macro_rules! spill_case {
     };
 }
 spill_case!(spill, f16, "C");
+spill_case!(single_c, f32, "C");
+spill_case!(double_c, f64, "C");
+
+// Select either side of the fa7 -> a0 transition without FP arithmetic.
+macro_rules! select {
+    ($name:ident, $ty:ty) => {
+        #[inline(never)]
+        pub extern "C" fn $name(
+            _: $ty, _: $ty, _: $ty, _: $ty, _: $ty, _: $ty, _: $ty,
+            last_fp: $ty, first_gp: $ty, gp: bool,
+        ) -> $ty {
+            if gp { first_gp } else { last_fp }
+        }
+    };
+}
+select!(single_select, f32);
+select!(double_select, f64);
 spill_case!(half_rust, f16, "Rust");
 spill_case!(single_rust, f32, "Rust");
 spill_case!(double_rust, f64, "Rust");
@@ -82,6 +99,24 @@ MAIN = """#![feature(f16, f128)]
 use float_abi::*;
 use std::hint::black_box;
 fn main() {
+    macro_rules! selected_bits {
+        ($name:ident, $ty:ty, $values:expr) => {
+            for bits in black_box($values) {
+                let x = <$ty>::from_bits(bits);
+                let y = <$ty>::from_bits(!bits);
+                for gp in [false, true] {
+                    let z = $name(0., 1., 2., 3., 4., 5., 6., x, y, black_box(gp));
+                    assert_eq!(z.to_bits(), if gp { !bits } else { bits }, stringify!($name));
+                }
+            }
+        };
+    }
+    selected_bits!(single_select, f32, [
+        0, 1, 0x80000000, 0x7f800000, 0x7fc000ab, 0xff800123,
+    ]);
+    selected_bits!(double_select, f64, [
+        0, 1, 0x8000000000000000, 0x7ff0000000000000, 0x7ff80000000000ab, 0xfff0000000000123,
+    ]);
     for i in 0..=255u64 {
         let x = black_box(i.wrapping_mul(0x9e3779b97f4a7c15));
         let y = x as u128 | ((!x as u128) << 64);
@@ -135,6 +170,8 @@ fn main() {
             }};
         }
         check!(spill, f16, u16);
+        check!(single_c, f32, u32);
+        check!(double_c, f64, u64);
         check!(half_rust, f16, u16);
         check!(single_rust, f32, u32);
         check!(double_rust, f64, u64);

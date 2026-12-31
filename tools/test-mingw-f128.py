@@ -1,13 +1,13 @@
 """Link x86-64 MinGW binary128 arithmetic to locally rebuilt Rust helpers."""
+import argparse
 import os
 from pathlib import Path
 import shutil
 import struct
 import subprocess
-import sys
 import tempfile
 
-from unicorn import Uc, UC_ARCH_X86, UC_MODE_64
+from unicorn import UC_HOOK_CODE, Uc, UC_ARCH_X86, UC_MODE_64
 from unicorn import x86_const as reg
 
 
@@ -48,6 +48,17 @@ def load(path):
 
 def main(path):
     cpu, funcs = load(path)
+    expected = {"__addtf3", "__subtf3", "__multf3", "__divtf3",
+                "__extenddftf2", "__trunctfdf2", "fmaf128", "__rust_u128_mulo"}
+    calls = set()
+
+    def record(cpu, address, size, helper):
+        calls.add(helper)
+
+    for name in expected:
+        pc = funcs[name]
+        cpu.hook_add(UC_HOOK_CODE, record, name, begin=pc, end=pc)
+
     saved, stack, data, stop = 0x1122334455667722, 0x1fff08, 0x100000, 0x110000
     cpu.mem_map(data, 0x100000)
 
@@ -113,7 +124,19 @@ def main(path):
     fused(largest, two, largest | sign, largest)
     fused(sign, one, sign, sign)
     fused(1, two, 1, 3)
-    print("MinGW PE64 f128 arithmetic, conversion and fused multiply-add passed 23 cases")
+    limit = (1 << 128) - 1
+    for a, b in [(0, limit), (1, limit), (2, (1 << 127) - 1),
+                 (2, 1 << 127), (limit, limit), (1 << 64, 1 << 64),
+                 (123456789, 987654321 << 79), (1 << 100, 1 << 27)]:
+        cpu.mem_write(data, a.to_bytes(16, "little") + b.to_bytes(16, "little") + b"\xcd" * 16)
+        cpu.reg_write(reg.UC_X86_REG_RCX, data)
+        cpu.reg_write(reg.UC_X86_REG_RDX, data + 16)
+        cpu.reg_write(reg.UC_X86_REG_R8, data + 32)
+        call("checked_mul")
+        assert cpu.reg_read(reg.UC_X86_REG_XMM0) == a * b & limit
+        assert cpu.mem_read(data + 32, 16) == bytes([a * b > limit]) + b"\xcd" * 15
+    assert calls == expected, expected - calls
+    print("MinGW PE64 passed 23 binary128 cases and 8 checked u128 products")
 
 
 TARGET = "x86_64-pc-windows-gnu"
@@ -144,10 +167,16 @@ pub extern "C" fn narrow(x: f128) -> f64 { x as f64 }
 pub extern "C" fn fused(x: f128, y: f128, z: f128) -> f128 {
     core::intrinsics::fma(x, y, z)
 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn checked_mul(a: u128, b: u128, flag: *mut u8) -> u128 {
+    let (result, overflow) = a.overflowing_mul(b);
+    unsafe { *flag = overflow as u8 };
+    result
+}
 """
 
 
-def build(compiler, plugin, directory):
+def build(compiler, plugin, directory, ucrt):
     root = Path(subprocess.check_output(
         [compiler, f"-Zcodegen-backend={plugin}", "--print=sysroot"], text=True).strip())
     library = root / "lib/rustlib/src/rust/library"
@@ -169,14 +198,25 @@ def build(compiler, plugin, directory):
         path, = target.rglob(f"lib{name}-*.rlib")
         return path
 
+    # At opt-level 0, a COFF member can also retain references to the
+    # unrelated f32/f64 math imports. Resolve them for the linker. Unicorn
+    # never loads a CRT DLL, so an actual call through an import must fail.
+    crt = ucrt if ucrt else "-lucrt"
     exe = directory / "probe.exe"
     subprocess.run(["x86_64-w64-mingw32-ld", "--gc-sections", "--image-base", "0x400000",
-                    "--entry", "evaluate", "-u", "narrow", "-u", "fused", rlib("quad"), "--start-group",
-                    rlib("core"), rlib("compiler_builtins"), "--end-group", "-o", exe],
+                    "--entry", "evaluate", "-u", "narrow", "-u", "fused", "-u", "checked_mul",
+                    rlib("quad"), "--start-group",
+                    rlib("core"), rlib("compiler_builtins"), crt, "--end-group", "-o", exe],
                    cwd=directory, check=True)
     main(exe)
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("plugin", type=Path)
+    parser.add_argument("--ucrt", type=Path, help="MinGW libucrt.a outside the linker search path")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        build(*(Path(x).resolve(strict=True) for x in sys.argv[1:]), Path(tmp))
+        build(args.compiler.resolve(strict=True), args.plugin.resolve(strict=True),
+              Path(tmp), args.ucrt.resolve(strict=True) if args.ucrt else None)

@@ -106,7 +106,11 @@ exec "$compiler" "-Zcodegen-backend=$RUSTLE_TEST_BACKEND" "$@"
     else:
         engines.insert(0, ("LLVM", "llvm"))
     verdict = "passed with Rustle" if rustle_only else "matches LLVM"
-    subprocess.run([cargo, "generate-lockfile", "--offline"], cwd=root, env=env, check=True, timeout=60)
+    # Stress jobs may take hours under emulation, including compilation
+    # on a shared builder. Keep the ordinary CI time limits otherwise.
+    build_timeout = None if stress else (7200 if build_std else 1200)
+    subprocess.run([cargo, "generate-lockfile", "--offline"], cwd=root, env=env, check=True,
+                   timeout=None if stress else 60)
     total = ignored = skipped = 0
     for name in suites:
         results = []
@@ -129,7 +133,7 @@ exec "$compiler" "-Zcodegen-backend=$RUSTLE_TEST_BACKEND" "$@"
             print(target, name, label, flush=True)
             build = subprocess.run([cargo, "rustc", "--locked", "--offline", "--target", target, *std,
                                     "--test", name, "--message-format=json-render-diagnostics", *extra],
-                                   cwd=root, env=child, text=True, stdout=subprocess.PIPE, check=True, timeout=7200 if build_std else 1200)
+                                   cwd=root, env=child, text=True, stdout=subprocess.PIPE, check=True, timeout=build_timeout)
             binary, = [Path(obj["executable"]) for obj in map(json.loads, build.stdout.splitlines())
                        if obj.get("executable") and obj.get("target", {}).get("name") == name]
             if not binary.resolve(strict=True).is_relative_to((root / label).resolve()):

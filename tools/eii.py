@@ -53,7 +53,7 @@ insert(aot, "                let data_id = crate::constant::codegen_static(", ""
 insert(aot, "    let function_sections = std::mem::take(", """
     let eii_statics = std::mem::take(&mut module.eii_statics);
 """)
-insert(aot, "    if !summaries.is_empty() {", """
+insert(aot, "    for (name, data) in lto::sections(summaries) {", """
     for (name, implementation, weak) in eii_statics {
         // Both static names must have the same address. Upgrade imports
         // in place so existing relocations retain their SymbolId.
