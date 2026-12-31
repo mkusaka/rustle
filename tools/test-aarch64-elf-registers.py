@@ -178,16 +178,32 @@ def main(compiler, plugin):
                     print(f"{hard} {label} O{level}: bfloat16 and {len(TYPES)} SIMD types passed")
         cmd = [compiler, f"-Zcodegen-backend={plugin}", "--target", soft, "--crate-type=lib",
                "--edition=2024", "-Cpanic=abort", "--emit=obj=soft.o", "-"]
-        for source, diagnostic in (
-            (SOURCE, b"Cranelift does not support f16b on this target"),
-            (SOFT_SIMD, b"cannot lower floating-point or SIMD soft-float signatures"),
-        ):
-            result = subprocess.run(cmd, input=source, capture_output=True, **opts)
-            if (result.returncode != 1 or Path(tmp, "soft.o").exists()
-                    or diagnostic not in result.stderr or b"internal compiler error" in result.stderr
-                    or b"panicked at" in result.stderr):
-                raise SystemExit(f"expected {diagnostic!r} on {soft}, got {result.stderr!r}")
-        print(f"{soft}: bfloat16 and SIMD rejected cleanly")
+        diagnostic = b"cannot lower floating-point or SIMD soft-float signatures"
+        result = subprocess.run(cmd, input=SOFT_SIMD, capture_output=True, **opts)
+        if (result.returncode != 1 or Path(tmp, "soft.o").exists()
+                or diagnostic not in result.stderr or b"internal compiler error" in result.stderr
+                or b"panicked at" in result.stderr):
+            raise SystemExit(f"expected {diagnostic!r} on {soft}, got {result.stderr!r}")
+        for level in (0, 3):
+            subprocess.run([*cmd[:-1], f"-Copt-level={level}", "-"], input=SOURCE, check=True, **opts)
+            code = functions(Path(tmp, "soft.o"))
+            for name in ("bf_pack", "bf_unpack", "bf_rotate", "bf_ninth"):
+                cpu = machine(code[name], None)
+                for x in (0, 1, 0x8000, 0x3f80, 0x7f80, 0x7f81, 0xffc1, 0xffff):
+                    arg = x | (0xcafe7f80 << 16) if name == "bf_rotate" else x
+                    cpu.reg_write(arm.UC_ARM64_REG_SP, 0x30000)
+                    cpu.reg_write(arm.UC_ARM64_REG_LR, 0x20000)
+                    cpu.reg_write(arm.UC_ARM64_REG_X0, arg ^ 1 if name == "bf_ninth" else arg)
+                    cpu.reg_write(arm.UC_ARM64_REG_H0, x ^ 0xffff)
+                    cpu.mem_write(0x30000, x.to_bytes(2, "little") + b"\xa5" * 6)
+                    cpu.emu_start(0x10000, 0x20000, count=256)
+                    assert cpu.reg_read(arm.UC_ARM64_REG_PC) == 0x20000
+                    assert cpu.reg_read(arm.UC_ARM64_REG_SP) == 0x30000
+                    bits = 48 if name == "bf_rotate" else 16
+                    expected = (x << 32) | 0xcafe7f80 if name == "bf_rotate" else x
+                    actual = cpu.reg_read(arm.UC_ARM64_REG_X0) & ((1 << bits) - 1)
+                    assert actual == expected, (name, hex(actual), hex(expected))
+            print(f"{soft} O{level}: integer-register bfloat16 passed, SIMD rejected")
 
 
 if __name__ == "__main__":

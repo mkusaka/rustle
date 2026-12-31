@@ -1,5 +1,72 @@
         sym::volatile_copy_memory | sym::volatile_copy_nonoverlapping_memory
         | sym::volatile_set_memory
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+                && fx.tcx.sess.target.endian == rustc_abi::Endian::Little
+                && fx.pointer_type == types::I64 =>
+        {
+            // Ordinary memcpy/memmove/memset may omit or duplicate accesses,
+            // including a move with equal pointers. Keep every byte access
+            // observable and avoid any dependency on libc or compiler-builtins.
+            intrinsic_args!(fx, args => (dst, src, count); intrinsic);
+            let elem_size = fx.layout_of(generic_args.type_at(0)).size.bytes();
+            if elem_size != 0 {
+                let dst = dst.load_scalar(fx);
+                let src = src.load_scalar(fx);
+                let count = count.load_scalar(fx);
+                let size = fx.bcx.ins().imul_imm_u(count, elem_size.cast_signed());
+                let mut sig = Signature::new(fx.target_config.default_call_conv);
+                for arg in [dst, src, size] {
+                    sig.params.push(AbiParam::new(fx.bcx.func.dfg.value_type(arg)));
+                }
+
+                // x0 destination, x1 source (w1 fill byte), x2 byte count.
+                // Walk backwards only when the start of dst overlaps src
+                // at a positive offset. Both loops access each byte once.
+                let mut code = vec![0xd503_245f_u32]; // bti c
+                if intrinsic == sym::volatile_set_memory {
+                    code.extend_from_slice(&[
+                        0xb400_0082, // cbz x2, done
+                        0x3800_1401, // fill: strb w1, [x0], #1
+                        0xf100_0442, // subs x2, x2, #1
+                        0x54ff_ffc1, // b.ne fill
+                    ]);
+                } else {
+                    if intrinsic == sym::volatile_copy_memory {
+                        code.extend_from_slice(&[
+                            0xb400_0222, // cbz x2, done
+                            0xeb01_001f, // cmp x0, x1
+                            0x5400_0169, // b.ls forward
+                            0xcb01_0003, // sub x3, x0, x1
+                            0xeb02_007f, // cmp x3, x2
+                            0x5400_0102, // b.hs forward
+                            0x8b02_0021, // add x1, x1, x2
+                            0x8b02_0000, // add x0, x0, x2
+                            0x385f_fc23, // back: ldrb w3, [x1, #-1]!
+                            0x381f_fc03, // strb w3, [x0, #-1]!
+                            0xf100_0442, // subs x2, x2, #1
+                            0x54ff_ffa1, // b.ne back
+                            0xd65f_03c0, // ret
+                        ]);
+                    } else {
+                        code.push(0xb400_00a2); // cbz x2, done
+                    }
+                    code.extend_from_slice(&[
+                        0x3840_1423, // forward: ldrb w3, [x1], #1
+                        0x3800_1403, // strb w3, [x0], #1
+                        0xf100_0442, // subs x2, x2, #1
+                        0x54ff_ffa1, // b.ne forward
+                    ]);
+                }
+                code.push(0xd65f_03c0); // done: ret
+                let bytes: Vec<_> = code.into_iter().flat_map(u32::to_le_bytes).collect();
+                let id = fx.module.declare_anonymous_function(&sig).unwrap();
+                fx.module.define_function_bytes(id, 4, &bytes, &[]).unwrap();
+                let callee = fx.module.declare_func_in_func(id, fx.bcx.func);
+                fx.bcx.ins().call(callee, &[dst, src, size]);
+            }
+        }
+        sym::volatile_copy_memory | sym::volatile_copy_nonoverlapping_memory
+        | sym::volatile_set_memory
             if crate::rustle_linux_rv64(&fx.tcx.sess.opts.target_triple.to_string()) =>
         {
             let size = fx.layout_of(generic_args.type_at(0)).size.bytes();
@@ -98,7 +165,11 @@
                 && fx.tcx.sess.target.endian == rustc_abi::Endian::Little
                 && fx.pointer_type == types::I64
                 && !crate::rustle_softfloat(fx.tcx.sess)
-                && (generic_args.type_at(0).is_floating_point() || generic_args.type_at(0).is_integral()) =>
+                && matches!(generic_args.type_at(0).kind(),
+                    ty::Float(_) | ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char
+                    | ty::FnPtr(..) | ty::RawPtr(..) | ty::Ref(..))
+                // References and raw pointers with metadata use two words.
+                && fx.clif_type(generic_args.type_at(0)).is_some() =>
         {
             // Ordinary CLIF memory operations can be eliminated or folded.
             // An opaque call keeps even a discarded volatile read observable.

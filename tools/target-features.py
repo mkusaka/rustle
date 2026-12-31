@@ -73,11 +73,13 @@ replace("    match back::versioned_llvm_target(sess).parse::<target_lexicon::Tri
     };
     match normalized.parse::<target_lexicon::Triple>() {""")
 replace("                Os::None => vec![],", "")
-# AAPCS64 carries bfloat16 arguments and results in h registers.
+# AAPCS64 uses H registers or raw integer payloads on soft-float targets.
 replace("has_reliable_f16b: false,", """// ARM and Arm64EC have no Cranelift ISA builder. For queries
             // about an unselected platform, use the Rust ABI's bfloat16
             // capability. Preserve the tested carrier check for all codegen.
             has_reliable_f16b: rustle_aarch64_fp_abi(sess)
+                || matches!(sess.opts.target_triple.to_string().as_str(),
+                    "aarch64-unknown-none-softfloat" | "aarch64v8r-unknown-none-softfloat")
                 || (rustle_platform_probe(sess) && matches!(sess.target.arch, Arch::Arm | Arch::Arm64EC)),""")
 text += """
 // Restrict both bfloat16 and narrow SIMD carriers to tested hard-float ABIs.
@@ -104,9 +106,18 @@ fn rustle_aarch64_fp_abi(sess: &EarlySession) -> bool {
 }
 """
 
+replace("""        // FIXME(f16_f128): `rustc_codegen_llvm` currently disables support on Windows GNU
+        // targets due to GCC using a different ABI than LLVM. Therefore `f16` and `f128`
+        // won't be available when using a LLVM-built sysroot.
+        let has_reliable_f16_f128 =""",
+        """        // MinGW's remaining half-precision ABI mismatch does not
+        // affect binary128. Both the Rust ABI and compiler-builtins calls
+        // use indirect f128 arguments and a hidden result pointer here.
+        let has_reliable_f16 =""")
+replace("has_reliable_f16: has_reliable_f16_f128,", "has_reliable_f16,")
+replace("has_reliable_f16_math: has_reliable_f16_f128,", "has_reliable_f16_math: has_reliable_f16,")
 replace("let has_reliable_f128_math = has_reliable_f16_f128 && sess.target.env == Env::Gnu;",
-        """let has_reliable_f128 = has_reliable_f16_f128
-            && !matches!(sess.target.arch, Arch::AmdGpu | Arch::Nvptx64 | Arch::PowerPC)
+        """let has_reliable_f128 = !matches!(sess.target.arch, Arch::AmdGpu | Arch::Nvptx64 | Arch::PowerPC)
             && !(sess.target.arch == Arch::PowerPC64 && sess.target.endian == rustc_abi::Endian::Big);
         let has_reliable_f128_math = has_reliable_f128 && sess.target.env == Env::Gnu
             && sess.target.os == Os::Linux && sess.target.pointer_width > 32;""")

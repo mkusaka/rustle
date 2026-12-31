@@ -59,6 +59,15 @@ for target in ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu_ilp32",
                                   timeout=60).splitlines()
     assert (b"target_has_reliable_f128_math" in cfg) == (target == "aarch64-unknown-linux-gnu"), target
 
+# MinGW supports the indirect binary128 ABI, but not half precision
+# or the separate libm binary128 interface.
+for target in ("x86_64-pc-windows-gnu", "x86_64-uwp-windows-gnu", "x86_64-win7-windows-gnu"):
+    cfg = subprocess.check_output([compiler, f"-Zcodegen-backend={backend}", "--target", target,
+                                   "--print=cfg"], env=dict(os.environ, RUSTC_BOOTSTRAP="1"),
+                                  timeout=60).splitlines()
+    actual = {line for line in cfg if line.startswith(b"target_has_reliable_")}
+    assert actual == {b"target_has_reliable_f128"}, (target, actual)
+
 # Unsupported binary128 ABIs must not select f128-dependent code during
 # platform discovery. Keep the little-endian Linux GNU control distinct.
 for target in ("amdgcn-amd-amdhsa", "nvptx64-nvidia-cuda", "powerpc-unknown-linux-gnu",

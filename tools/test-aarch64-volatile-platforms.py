@@ -68,6 +68,8 @@ def main(compiler, plugin):
             count = sum(scalar["check"](cpu, addresses, w, 0, store, kind, False, prefix, apple)
                         for prefix, w, _ in scalar["scalars"]() for store in (False, True)
                         for kind in ("unaligned", "repeat", "discard") if not (store and kind == "discard"))
+            count += sum(scalar["check"](cpu, addresses, 128, 0, store, "", False, "fat", apple)
+                         for store in (False, True))
             print(f"{target} O{level}: {count} volatile scalar accesses passed", flush=True)
 
 

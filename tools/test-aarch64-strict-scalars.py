@@ -14,12 +14,18 @@ DATA = 0x30000
 FIELDS = ((16, 1), (32, 3), (64, 7), (128, 15))
 
 
+EXTRA = {"bool": ("bool", 8), "char": ("char", 32), "ptr": ("*const u8", 64),
+         "mut": ("*mut u8", 64), "func": ('extern "C" fn(u32) -> u32', 64), "ref": ("&'static u8", 64)}
+
+
 def scalars():
     for prefix in ("", "u", "i"):
         if prefix:
             yield prefix, 8, 0
         for width, offset in FIELDS:
             yield prefix, width, offset
+    for prefix, (_, width) in EXTRA.items():
+        yield prefix, width, None
 
 
 def fixture():
@@ -39,9 +45,12 @@ impl Copy for f{w} {{}}
 #[unsafe(no_mangle)] pub extern "C" fn send_{w}(p:&mut P, x:f{w}) {{ p.{name} = x; }}
 """)
     for prefix, w, _ in scalars():
-        ty = (prefix or "f") + str(w)
-        if w == 8:
+        ty = EXTRA[prefix][0] if prefix in EXTRA else (prefix or "f") + str(w)
+        if w == 8 or prefix in ("char", "ref"):
             lines.append(f"impl Copy for {ty} {{}}")
+        # The no_core fixture cannot implement Copy for function pointers.
+        other = f", y:{ty}" if prefix == "func" else ""
+        second = "y" if prefix == "func" else "x"
         lines.append(f"""
 impl Copy for *const {ty} {{}}
 impl Copy for *mut {ty} {{}}
@@ -51,8 +60,8 @@ impl Copy for *mut {ty} {{}}
 #[unsafe(no_mangle)] pub unsafe extern "C" fn read_repeat{prefix}{w}(p:*const {ty})->{ty} {{
     unsafe {{ volatile_load(p); volatile_load(p) }}
 }}
-#[unsafe(no_mangle)] pub unsafe extern "C" fn send_repeat{prefix}{w}(p:*mut {ty}, x:{ty}) {{
-    unsafe {{ volatile_store(p,x); volatile_store(p,x); }}
+#[unsafe(no_mangle)] pub unsafe extern "C" fn send_repeat{prefix}{w}(p:*mut {ty}, x:{ty}{other}) {{
+    unsafe {{ volatile_store(p,x); volatile_store(p,{second}); }}
 }}
 #[unsafe(no_mangle)] pub unsafe extern "C" fn read_unaligned{prefix}{w}(p:*const {ty})->{ty} {{
     unsafe {{ unaligned_volatile_load(p) }}
@@ -75,6 +84,12 @@ impl Copy for {ty} {{}}
 #[unsafe(no_mangle)] pub extern "C" fn send_{ty}(p:&mut P{prefix}, x:{ty}) {{ p.{name} = x; }}
 """)
     lines.append("""
+#[unsafe(no_mangle)] pub unsafe extern "C" fn read_fat128(p:*const *const [u8])->*const [u8] {
+    unsafe { volatile_load(p) }
+}
+#[unsafe(no_mangle)] pub unsafe extern "C" fn send_fat128(p:*mut *const [u8], value:*const [u8]) {
+    unsafe { volatile_store(p,value); }
+}
 pub struct Pair { a:u64, b:u64 }
 impl Copy for Pair {}
 #[repr(C, packed)] pub struct Mixed { pad:u8, pair:Pair, wide:u128 }
@@ -96,24 +111,43 @@ def check(cpu, addresses, width, offset, store, kind, strict, prefix, apple=Fals
     integer = bool(prefix)
     aligned = kind in ("repeat", "discard")
     times = 2 if kind == "repeat" else 1
-    for skew in range(0, 16, size if aligned else 1):
+    # A slice pointer is two independently aligned 64-bit words.
+    step = 8 if prefix == "fat" else size if aligned else 1
+    for skew in range(0, 16, step):
         base = DATA + skew
         address = base + offset if not kind else base
         original = bytes(range(128))
-        value = (0xFFFF800012345678FEDCBA987C017F81 & ((1 << width) - 1)).to_bytes(size, "little")
+        # Use only valid representations, including an actual function and
+        # a reference to live, initialized storage outside the access range.
+        if prefix == "fat":
+            bits = (DATA + 256) | (8 << 64)
+        elif prefix == "bool":
+            bits = skew & 1
+        elif prefix == "char":
+            bits = (0, 0xd7ff, 0xe000, 0x10ffff)[(skew // 4) % 4]
+        elif prefix == "func":
+            bits = addresses["rustle_identity"]
+        elif prefix in ("ptr", "mut", "ref"):
+            bits = DATA + 256
+        else:
+            bits = 0xFFFF800012345678FEDCBA987C017F81 & ((1 << width) - 1)
+        value = bits.to_bytes(size, "little")
         memory = bytearray(original)
         memory[address - DATA:address - DATA + size] = value
         cpu.context_restore(initial)
         cpu.mem_write(DATA, original if store else bytes(memory))
         cpu.reg_write(UC_ARM64_REG_X0, base)
-        bits = int.from_bytes(value, "little")
         if store and integer:
-            # AAPCS64 starts the 128-bit argument in the even register pair.
+            # AAPCS64 aligns i128 to the even register pair. Slice pointers
+            # and Darwin i128 arguments start at the next register instead.
             if width == 128:
-                cpu.reg_write(UC_ARM64_REG_X1 if apple else UC_ARM64_REG_X2, bits & ((1 << 64) - 1))
-                cpu.reg_write(UC_ARM64_REG_X2 if apple else UC_ARM64_REG_X3, bits >> 64)
+                adjacent = apple or prefix == "fat"
+                cpu.reg_write(UC_ARM64_REG_X1 if adjacent else UC_ARM64_REG_X2, bits & ((1 << 64) - 1))
+                cpu.reg_write(UC_ARM64_REG_X2 if adjacent else UC_ARM64_REG_X3, bits >> 64)
             else:
                 cpu.reg_write(UC_ARM64_REG_X1, bits)
+                if prefix == "func":
+                    cpu.reg_write(UC_ARM64_REG_X2, bits)
         else:
             cpu.reg_write(UC_ARM64_REG_Q0, bits if store else 0)
         accesses.clear()
@@ -199,7 +233,8 @@ def main(compiler, plugin, linker="aarch64-linux-gnu-ld"):
             count = sum(check(cpu, addresses, w, offset, store, kind, strict, prefix)
                         for prefix, w, offset in scalars() for store in (False, True)
                         for kind in ("", "unaligned", "repeat", "discard")
-                        if not (store and kind == "discard") and not (w == 8 and not kind))
+                        if not (store and kind == "discard") and (kind or (offset is not None and w != 8)))
+            count += sum(check(cpu, addresses, 128, 0, store, "", strict, "fat") for store in (False, True))
             count += check_copy(cpu, addresses, "send_copy_pair", 1, strict)
             count += check_copy(cpu, addresses, "send_copy_wide", 17, strict)
             print(f"{target} {flags or 'defaults'} O{level}: {count} field accesses passed", flush=True)

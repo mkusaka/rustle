@@ -122,8 +122,9 @@ a homogeneous triple and reads the ninth argument from the stack.
 It also checks the Rust ABI for 15 narrow integer and pointer SIMD types.
 On vectors narrower than one D register, the probe sets padding bits
 to expose reads that take lane data from the wrong bit positions.
-For `aarch64-unknown-none-softfloat` it checks that Rustle rejects
-unsupported bfloat16 and SIMD signatures with a diagnostic.
+For `aarch64-unknown-none-softfloat` it checks integer-register and
+stack bfloat16 calls, including a packed triple. The probe still
+requires a diagnostic for unsupported SIMD signatures.
 
 The [Mach-O and COFF probe](../tools/test-aarch64-coff-macho-registers.py)
 runs the same register checks on ten AArch64 Apple targets, including
@@ -989,6 +990,23 @@ The cast probe checks each width against signed and unsigned 8-, 16-,
 `f16`, `f32` and `f64`, and an exact `f128` round trip through `f64`.
 SIMD signatures remain unsupported on these targets.
 
+The [cross-target bfloat16 probe](../tools/probe-cross-bfloat.py)
+passes all 65,536 encodings through the Rust ABI, a C callback,
+a three-field struct, packing and unpacking functions and a ninth
+argument. It checks the two ARM64 soft-float targets, all three RV64
+LP64 targets and 15 RV64 LP64D targets at optimization levels 0 and 3.
+LP64D requires NaN-boxed values in the floating-point registers and
+passes the ninth argument in `a0`. The integer-only ABIs pass that
+argument on the stack. The probe checks `target_has_reliable_f16b` in
+both platform queries and compiled code. The flag is set for the two
+ARM64 targets and remains unset on RV64, matching the pinned compiler.
+These freestanding objects run under QEMU with a Linux exit syscall.
+They do not test each target's operating system.
+
+```sh
+python3 tools/probe-cross-bfloat.py "$root/bin/rustc" "$plugin"
+```
+
 Run the [scalar probe](../tools/test-cross-softfloat.py) with GNU target
 binutils, QEMU and a matching soft-float archive. For example, after
 installing the pinned target libraries for AArch64 and RV64IMAC, run
@@ -1433,11 +1451,24 @@ offset records. At O0 and O3 it checks six strict targets (Armv8-R
 bare metal, Hermit, Hyperlight, NuttX, QTEE and TeeOS), Linux GNU and
 Fuchsia, plus both orders of the alignment overrides. It checks data
 bits, byte coverage, guard bytes and access widths. Volatile cases
-also cover signed and unsigned bytes. The
+also cover signed and unsigned bytes, valid booleans and Unicode
+scalar values, thin pointers, references and function pointers. Slice
+pointers are checked separately for preservation of both pointer
+and length. The
 [Mach-O and COFF probe](../tools/test-aarch64-volatile-platforms.py)
 resolves local branches in macOS and Windows objects and executes
 the same volatile cases without a platform linker. Neither probe
 tests atomics, volatile aggregate copies or memory-mapped devices.
+
+The [volatile memory probe](../tools/test-aarch64-volatile-memory.py)
+checks `volatile_copy_memory`, `volatile_copy_nonoverlapping_memory`
+and `volatile_set_memory` on little-endian LP64 AArch64. Integer-only
+leaf functions transfer bytes without calling libc or compiler-builtins.
+The probe records the exact read and write sequence for two consecutive
+operations, including overlapping and identical ranges for moves,
+zero-length transfers, and element sizes of 0, 1, 3, 4 and 16 bytes.
+It runs at O0 and O3 on GNU/Linux, Fuchsia, Armv8-R, both bare-metal
+soft-float targets, macOS and the MSVC and GNU Windows targets.
 
 ### AArch64 binary128 multiply-add
 

@@ -72,7 +72,11 @@ fn rustle_x64(fx: &FunctionCx<'_, '_, '_>) -> bool {
 }
 
 fn rustle_has_cx16(fx: &FunctionCx<'_, '_, '_>) -> bool {
-    rustle_x64(fx)
+    // The native CLIF instruction works across x86-64 ABIs. Only the
+    // handwritten fallback helper requires the Linux SysV calling convention.
+    fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+        && fx.pointer_type == types::I64
+        && !crate::rustle_softfloat(fx.tcx.sess)
         && fx
             .tcx
             .sess
